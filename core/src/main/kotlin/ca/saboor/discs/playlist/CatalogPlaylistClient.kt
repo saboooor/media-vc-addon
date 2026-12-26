@@ -31,21 +31,26 @@ class CatalogPlaylistClient(
             require(uri.scheme == "https" && uri.host == host && uri.port == -1 && uri.userInfo == null) { "Invalid catalog pagination URL." }
             require(visited.add(uri) && visited.size <= 50) { "Playlist has too many pages." }
             val json = fetch(uri, token)
-            val page = if (service == "Spotify") json else if (json.has("data") && json.getAsJsonArray("data").firstOrNull()?.asJsonObject?.has("relationships") == true)
-                json.getAsJsonArray("data")[0].asJsonObject.getAsJsonObject("relationships").getAsJsonObject("tracks") else json
-            val items = page.getAsJsonArray(if (service == "Spotify") "items" else "data")
+            // Apple Music wraps the initial tracks in a playlist. Later pages contain songs,
+            // which can have their own unrelated relationships (e.g. albums or artists).
+            val page = if (service == "Spotify") json else json.array("data")?.firstOrNull()
+                ?.takeIf { it.isJsonObject }?.asJsonObject?.obj("relationships")?.obj("tracks") ?: json
+            val items = page.array(if (service == "Spotify") "items" else "data")
                 ?: error("$service did not return playlist tracks. Check token permissions and playlist access.")
             for (element in items) {
                 if (!element.isJsonObject) continue
                 val entry = element.asJsonObject
                 val song = if (service == "Spotify") {
-                    val item = entry.get("item")?.takeIf { it.isJsonObject }?.asJsonObject
-                        ?: entry.get("track")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                    if (item.text("type") != "track" || item.get("is_local")?.asBoolean == true) continue
-                    Song(item.text("name"), item.getAsJsonArray("artists")?.map { it.asJsonObject.text("name") }?.joinToString(", ") ?: "")
+                    val item = entry.obj("item") ?: entry.obj("track") ?: continue
+                    if (item.text("type") != "track" || entry.flag("is_local") == true ||
+                        item.flag("is_local") == true || item.flag("is_playable") == false) continue
+                    val artists = item.array("artists")?.mapNotNull { artist ->
+                        artist.takeIf { it.isJsonObject }?.asJsonObject?.text("name")?.takeIf { it.isNotBlank() }
+                    } ?: continue
+                    Song(item.text("name"), artists.joinToString(", "))
                 } else {
                     if (entry.text("type") != "songs") continue
-                    val attributes = entry.getAsJsonObject("attributes") ?: continue
+                    val attributes = entry.obj("attributes") ?: continue
                     Song(attributes.text("name"), attributes.text("artistName"))
                 }
                 if (song.title.isNotBlank() && song.artist.isNotBlank()) songs += song
@@ -78,7 +83,10 @@ class CatalogPlaylistClient(
                 parts.last().matches(Regex("pl\\.[A-Za-z0-9-]+"))) { "Use a public Apple Music catalog playlist link with a country code." }
             return Reference("Apple Music", "/v1/catalog/${parts[0].lowercase()}/playlists/${parts.last()}?include=tracks")
         }
-        private fun JsonObject.text(key: String): String = get(key)?.takeUnless { it.isJsonNull }?.asString ?: ""
+        private fun JsonObject.obj(key: String) = get(key)?.takeIf { it.isJsonObject }?.asJsonObject
+        private fun JsonObject.array(key: String) = get(key)?.takeIf { it.isJsonArray }?.asJsonArray
+        private fun JsonObject.flag(key: String) = get(key)?.takeIf { it.isJsonPrimitive }?.asBoolean
+        private fun JsonObject.text(key: String) = get(key)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
         private val http by lazy { HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build() }
         private fun fetchJson(uri: URI, token: String): JsonObject {
             val request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(20))
