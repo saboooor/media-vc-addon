@@ -77,7 +77,7 @@ Chest queues:
 
 Music video screens:
 
-Optional full-color Fabric client: see [`screen-companion`](../screen-companion/README.md). Players without it keep normal item-frame colors.
+Optional full-color Fabric client: see [`screen-companion`](screen-companion/README.md). Players without it keep normal item-frame colors.
 
 - Form a rectangular wall grid of item frames (e.g. 1x1, 2x2, 3x2, 4x3) and run `/disc screen create [name]`.
 - Right-click the first corner item frame, then right-click the opposite corner item frame. For a 1x1 screen, click the same frame twice, pausing briefly between clicks. The plugin automatically detects the grid dimensions, facing direction, and orders the tiles. Item frames and glow item frames can be placed directly on a jukebox, including during playback.
