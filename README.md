@@ -118,6 +118,8 @@ Right-click a jukebox with a custom disc or an active chest queue to open a nati
 - YouTube playback always selects the best available audio source. Other audio sources are unchanged.
 - Close or Escape dismisses the dialog without stopping playback. Use Refresh to update the queue display; progress updates automatically above the jukebox.
 
+Look at a jukebox or its queue chest or shulker box within eight blocks. Use `/disc seek` to open the seek controls, or enter a position in whole seconds, `m:ss`, or `h:mm:ss`. For example, `/disc seek 1:30` goes to 90 seconds, `/disc seek +30` skips ahead 30 seconds, and `/disc seek -1:00` rewinds one minute. The command uses the same play and control permissions, track boundaries, and linked-screen updates as the dialog.
+
 Seeking is available only for seekable tracks. Controls affect both Plasmo Voice and Simple Voice Chat playback. Control menus expire after two minutes, require you to stay within eight blocks, and stop working when their track or disc changes. Servers predating Paper's dialog API use clickable chat controls instead.
 
 ## Permissions

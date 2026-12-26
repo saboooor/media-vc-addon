@@ -2,6 +2,7 @@ package ca.saboor.discs.command.subcommand
 
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.utils.playlistContainer
+import ca.saboor.discs.utils.queueJukebox
 import ca.saboor.discs.audio.AutoMix
 import ca.saboor.discs.audio.MixEnvelope
 import ca.saboor.discs.audio.MixFeatures
@@ -247,17 +248,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
         if (event.action != Action.RIGHT_CLICK_BLOCK || event.hand != EquipmentSlot.HAND ||
             event.useInteractedBlock() == Event.Result.DENY || event.player.isSneaking) return
         val chest = event.clickedBlock?.state?.playlistContainer() ?: return
-        var block = chest.block.getRelative(BlockFace.DOWN)
-        if (block.type != Material.JUKEBOX) {
-            val doubleChest = chest.inventory.holder as? DoubleChest
-            val leftJukebox = (doubleChest?.leftSide as? Chest)?.block?.getRelative(BlockFace.DOWN)
-            val rightJukebox = (doubleChest?.rightSide as? Chest)?.block?.getRelative(BlockFace.DOWN)
-            block = when {
-                leftJukebox?.type == Material.JUKEBOX -> leftJukebox
-                rightJukebox?.type == Material.JUKEBOX -> rightJukebox
-                else -> return
-            }
-        }
+        val block = chest.queueJukebox() ?: return
         val player = event.player
         val request = pending[player.uniqueId]
         if (request != null && !request.matching.get() && System.currentTimeMillis() - request.created > 120_000) {
