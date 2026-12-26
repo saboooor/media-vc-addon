@@ -4,6 +4,7 @@ import ca.saboor.discs.visualizer.SpectrumAnalyzer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.format.AudioDataFormat
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.format.Pcm16AudioDataFormat
 
 /** Analyze only frames being transmitted, never the decoder's look-ahead buffer. */
 internal class PlaybackSpectrumTap(private val format: AudioDataFormat) : AutoCloseable {
@@ -13,6 +14,10 @@ internal class PlaybackSpectrumTap(private val format: AudioDataFormat) : AutoCl
     private val channels = Array(format.channelCount) { FloatArray(format.chunkSampleCount) }
 
     fun accept(data: ByteArray, spectrum: SpectrumAnalyzer?, mix: MixAnalysis? = null, positionMs: Long = 0, scale: Double = 1.0): Boolean {
+        // The track-edge probe only needs to know if this entire PCM frame is silent.
+        if (spectrum == null && mix == null && format is Pcm16AudioDataFormat) {
+            return data.contentEquals(format.silenceBytes())
+        }
         pcm.clear()
         decoder.decode(data, pcm)
         val length = pcm.remaining() / channels.size

@@ -10,6 +10,35 @@ import org.junit.jupiter.api.Test
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.format.StandardAudioDataFormats
 
 class PlaybackSpectrumTapTest {
+    @Test fun `silence probes compare the full interleaved PCM frame in either byte order`() {
+        for (format in listOf(StandardAudioDataFormats.DISCORD_PCM_S16_LE, StandardAudioDataFormats.DISCORD_PCM_S16_BE)) {
+            val frame = format.silenceBytes().copyOf()
+            PlaybackSpectrumTap(format).use { tap ->
+                assertTrue(tap.accept(frame, null))
+                for (index in listOf(0, 1, 2, 3, frame.lastIndex - 1, frame.lastIndex)) {
+                    frame[index] = 1
+                    assertFalse(tap.accept(frame, null), "missed sample byte $index")
+                    assertEquals(1.toByte(), frame[index])
+                    frame[index] = 0
+                }
+                assertTrue(tap.accept(frame, null))
+                assertFalse(tap.accept(byteArrayOf(), null))
+                assertFalse(tap.accept(frame.copyOf(frame.size - 4), null))
+            }
+        }
+    }
+
+    @Test fun `an AutoMix consumer still receives PCM when the visualizer is off`() {
+        val format = StandardAudioDataFormats.DISCORD_PCM_S16_LE
+        val frame = ByteArray(format.expectedChunkSize()) { 16 }
+        val analysis = MixAnalysis()
+        PlaybackSpectrumTap(format).use { tap ->
+            assertFalse(tap.accept(frame, null, analysis, positionMs = 80))
+        }
+        assertTrue(analysis.snapshot().rms > 0.0)
+        assertEquals(80L, analysis.snapshot().audibleStartMs)
+    }
+
     @Test fun `prepared audio does not move visualizer until frames are transmitted`() {
         val format = StandardAudioDataFormats.DISCORD_PCM_S16_LE
         val analyzer = SpectrumAnalyzer()
