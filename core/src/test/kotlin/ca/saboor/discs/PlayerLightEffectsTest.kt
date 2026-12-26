@@ -29,4 +29,29 @@ class PlayerLightEffectsTest {
         assertTrue(after.blocks.isEmpty())
         assertFalse(after.freezesLighting("world", 0, 0))
     }
+
+    @Test fun `loading a chunk visits only its linked positions and skips inactive lights`() {
+        val lamps = List(1024) { Position("world", it * 16 - 1, 15, -17) }
+        val lamp = lamps.first()
+        val shutter = lamp.copy(y = 16)
+        val links = lamps.map { Link(it, it, originalData = "beacon", shutterData = "glass") }
+        val snapshot = LightEffectMaskSnapshot(links)
+        val active = lamps.associateWith { "active" }
+        val reads = mutableListOf<Position>()
+        val visible = object : Map<Position, String> by active {
+            override val entries: Set<Map.Entry<Position, String>> get() = error("Unexpected full frame scan")
+            override fun get(key: Position): String? = active[key].also { reads.add(key) }
+        }
+        val updates = mutableMapOf<Position, String>()
+        snapshot.forEachVisibleBlock("other", -1, -2, visible) { pos, data -> updates[pos] = data }
+        snapshot.forEachVisibleBlock("world", -2, -2, visible) { pos, data -> updates[pos] = data }
+        assertTrue(reads.isEmpty())
+        snapshot.forEachVisibleBlock("world", -1, -2, visible) { pos, data -> updates[pos] = data }
+        assertEquals(setOf(lamp, shutter), reads.toSet())
+        assertEquals(2, reads.size)
+        assertEquals(mapOf(lamp to "active"), updates)
+
+        snapshot.forEachVisibleBlock("world", -1, -2, snapshot.blocks) { pos, data -> updates[pos] = data }
+        assertEquals(mapOf(lamp to "beacon", shutter to "glass"), updates)
+    }
 }
