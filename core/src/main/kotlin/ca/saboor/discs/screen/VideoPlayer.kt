@@ -941,8 +941,6 @@ class VideoPlayer(
         }
 
         internal fun proxiedInputOptions(): List<String> = listOf(
-            // Buffer compressed packets independently of timestamp-paced frame delivery.
-            "-thread_queue_size", "1024",
             // Skip nearby MKV data by reading ahead rather than opening another HTTP range.
             "-short_seek_size", "1048576",
             "-reconnect", "1",

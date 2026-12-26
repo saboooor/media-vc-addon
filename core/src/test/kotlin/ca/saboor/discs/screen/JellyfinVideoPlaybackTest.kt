@@ -72,8 +72,8 @@ class JellyfinVideoPlaybackTest {
 
     private fun decode(source: String, inputOptions: List<String>, filter: String): ByteArray {
         val command = listOf("ffmpeg", "-v", "error") + inputOptions + listOf(
-            "-i", source, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", filter,
-            "-threads:v", "1", "-flush_packets", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1")
+            "-i", source, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", filter) +
+            VideoPlayer.rawVideoOutputOptions() + listOf("-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1")
         val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start()
         return try {
             val bytes = process.inputStream.use { it.readBytes() }
