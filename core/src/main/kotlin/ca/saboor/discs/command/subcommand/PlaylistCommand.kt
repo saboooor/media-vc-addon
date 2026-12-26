@@ -417,7 +417,6 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
             var preparing: Deferred<PreparedMix?>? = null
             var preparingKey: QueueTrackKey? = null
             var preparingForAutoMix = false
-            var preparationFailed = false
             fun fadeDuration() = if (autoMixEnabled(block)) 2_000L else state.crossfadeSeconds * 1_000L
             fun prepare(target: Int) {
                 val key = live.keys.getOrNull(target) ?: return
@@ -426,7 +425,6 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                 preparing?.cancel()
                 preparingKey = key
                 preparingForAutoMix = analyze
-                preparationFailed = false
                 preparing = async(Dispatchers.IO) {
                     try {
                         val track = withTimeout(15_000L) {
@@ -438,19 +436,18 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         PreparedMix(key, track, features)
                     } catch (e: CancellationException) {
                         if (e !is TimeoutCancellationException) throw e
-                        preparationFailed = true
                         null
                     } catch (e: Exception) {
                         // Retry through normal playback for a useful error, without erasing a valid URL.
-                        preparationFailed = true
+                        ensureActive()
                         audioPlayerManager.reportPlaybackFailure(key.identifier,
                             PlaybackFailure.message(e, "Next-song preload failed"), e, "Next-song preload")
                         null
                     }
                 }
             }
-            suspend fun prepared(target: Int): PreparedMix? =
-                if (preparingKey == live.keys.getOrNull(target) && preparing?.isCompleted == true) preparing?.await() else null
+            fun completedPreparation(target: Int) =
+                preparing?.takeIf { it.isCompleted && preparingKey == live.keys.getOrNull(target) }
             suspend fun intact() = suspendSyncAt(block.location, voiceServer, plugin) {
                 block.type == Material.JUKEBOX && chest.block.state.playlistContainer() != null &&
                     block.asJukebox()?.record?.type == Material.AIR
@@ -492,7 +489,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                 if (controls.sentAudioMs == 0L && outgoing != null) recoverOutgoing()
                 controls.transitionPartner = null
                 outgoing?.cancelAndJoin(); outgoing = null; oldControls = null
-                val ready = prepared(target)
+                val ready = completedPreparation(target)?.await()
                 val incomingFeatures = ready?.let { AutoMix.chooseSection(controls.mixAnalysis.snapshot(), it.sections,
                     it.track.duration, controls.filterConfig.speed * controls.filterConfig.tempo) }
                 val mixPlan = plan ?: if (autoMixEnabled(block) && incomingFeatures != null)
@@ -543,7 +540,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         val resumed = controls.copyForRestart()
                         val resumeDisc = activeDisc
                         controls.transitionPartner = null
-                        preparing?.cancelAndJoin(); preparing = null; preparingKey = null; preparationFailed = false
+                        preparing?.cancelAndJoin(); preparing = null; preparingKey = null
                         current?.cancelAndJoin()
                         outgoing?.cancelAndJoin(); outgoing = null; oldControls = null; outgoingDisc = null; envelope = null
                         mixCommitment.clear()
@@ -672,7 +669,8 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                     // so listeners can see a promising match before the fade approaches.
                     if (controls.duration > 0 && remaining > 0 &&
                         (autoMixEnabled(block) || fadeDuration() > 0 && remaining <= 45_000)) prepare(nextIndex)
-                    val ready = prepared(nextIndex)
+                    val preparation = completedPreparation(nextIndex)
+                    val ready = preparation?.await()
                     val incomingFeatures = ready?.let { AutoMix.chooseSection(controls.mixAnalysis.snapshot(), it.sections,
                         it.track.duration, controls.filterConfig.speed * controls.filterConfig.tempo) }
                     val candidatePlan = if (autoMixEnabled(block)) AutoMix.plan(controls.duration,
@@ -694,7 +692,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         controls.seekable && !controls.isStream && remaining > 0
                     controls.autoMixStatus = when {
                         !controls.seekable || controls.isStream -> "AutoMix: unavailable for live/non-seekable audio"
-                        preparationFailed -> "AutoMix: next-song preload failed; retrying on playback"
+                        preparation != null && ready == null -> "AutoMix: next-song preload failed; retrying on playback"
                         ready == null -> "AutoMix: analyzing next song"
                         plan.beatAligned -> plan.readyDescription
                         incomingFeatures == null -> "AutoMix: intro analysis unavailable; smooth fade"
