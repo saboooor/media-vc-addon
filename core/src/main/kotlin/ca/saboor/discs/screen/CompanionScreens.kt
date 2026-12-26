@@ -40,7 +40,7 @@ object CompanionScreens : Listener, PluginMessageListener {
     fun capable(player: Player) = clients.contains(player.uniqueId)
     private val sequence = java.util.concurrent.atomic.AtomicInteger()
     fun frame(screen: Screen, jpeg: ByteArray, players: List<Player>, codec: Int = 0, width: Int = 0, height: Int = 0, stream: Int = 0, frame: Int = 0, keyframe: Boolean = true) {
-        require(jpeg.size <= 4 * 1024 * 1024)
+        require(jpeg.size <= ScreenFramePackets.MAX_BYTES)
         val ids = screen.flatMapIds
         require(ids.size == screen.columns * screen.rows && ids.size in 1..MAX_SCREEN_MAPS)
         val viewers = players.filter(::capable)
@@ -51,16 +51,10 @@ object CompanionScreens : Listener, PluginMessageListener {
             val sent = metadataSent.computeIfAbsent(viewer.uniqueId) { ConcurrentHashMap.newKeySet() }
             if (sent.add(anchor)) sendMetadata(screen, viewer)
         }
-        val body = ByteBuffer.allocate(36 + jpeg.size)
-            .putInt(screen.columns).putInt(screen.rows)
-            .putInt(codec).putInt(width).putInt(height).putInt(stream).putInt(frame).putInt(if (keyframe) 1 else 0).putInt(0)
-        body.put(jpeg)
-        val bytes = body.array()
         val number = sequence.incrementAndGet()
-        for (offset in bytes.indices step 32748) {
-            val length = minOf(32748, bytes.size - offset)
-            val chunk = ByteBuffer.allocate(16 + length).putInt(anchor).putInt(number)
-                .putInt(bytes.size).putInt(offset).put(bytes, offset, length).array()
+        ScreenFramePackets.emit(
+            anchor, number, screen.columns, screen.rows, codec, width, height, stream, frame, keyframe, jpeg
+        ) { chunk ->
             val packet = WrapperPlayServerPluginMessage(FRAME, chunk)
             viewers.forEach { PacketEvents.getAPI().playerManager.sendPacketSilently(it, packet) }
         }
