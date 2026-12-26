@@ -1,6 +1,7 @@
 package ca.saboor.discs.event
 
 import ca.saboor.discs.PlaybackControls
+import ca.saboor.discs.utils.LightHotbar
 import ca.saboor.discs.utils.PlayerAudience
 import ca.saboor.discs.utils.extend.suspendSyncFor
 import ca.saboor.discs.utils.extend.suspendSyncAt
@@ -71,10 +72,14 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
                 return mat.name.lowercase().split('_').joinToString(" ") { it.replaceFirstChar(Char::titlecase) }
             }
     }
-    private data class Pending(val jukebox: Block, val theatre: Boolean = false, val unlink: Boolean = false, val band: LightBand = LightBand.BASS, val savedHotbar: Array<ItemStack?>? = null, val expires: Long = System.currentTimeMillis() + 180_000)
+    private class Pending(val jukebox: Block, val theatre: Boolean, val band: LightBand, val hotbar: LightHotbar) {
+        var timeout: Job? = null
+    }
     private val toolKey by lazy { NamespacedKey(plugin, "light_dye_tool") }
 
     companion object {
+        private const val EDIT_TIMEOUT_MS = 180_000L
+
         fun bandDyeMaterial(band: LightBand): Material = when (band) {
             LightBand.DEEP_BASS -> Material.RED_DYE
             LightBand.BASS -> Material.ORANGE_DYE
@@ -377,35 +382,39 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
 
     private fun createToolItem(action: String, material: Material, name: Component, loreLines: List<Component>): ItemStack {
         val stack = ItemStack(material)
-        val meta = stack.itemMeta ?: return stack
+        val meta = checkNotNull(stack.itemMeta)
         meta.displayName(name.decoration(TextDecoration.ITALIC, false))
         meta.lore(loreLines.map { it.decoration(TextDecoration.ITALIC, false) })
-        runCatching { meta.persistentDataContainer.set(toolKey, PersistentDataType.STRING, action) }
+        meta.persistentDataContainer.set(toolKey, PersistentDataType.STRING, action)
         stack.itemMeta = meta
         return stack
     }
 
-    private fun toolAction(item: ItemStack?): String? {
-        if (item == null || item.type == Material.AIR) return null
-        val meta = item.itemMeta ?: return null
-        val tag = runCatching { meta.persistentDataContainer.get(toolKey, PersistentDataType.STRING) }.getOrNull()
-        if (tag != null) return tag
-        bandFromDyeMaterial(item.type)?.let { return it.name }
-        if (item.type == Material.BLACK_DYE || item.type == Material.SHEARS) return "UNLINK"
-        return null
+    private fun toolAction(item: ItemStack): String? {
+        if (item.type.isAir) return null
+        val tags = item.itemMeta?.persistentDataContainer ?: return null
+        if (!tags.has(toolKey, PersistentDataType.STRING)) return null
+        return tags.get(toolKey, PersistentDataType.STRING)
     }
 
-    private fun isToolItem(item: ItemStack?): Boolean {
-        if (item == null || item.type == Material.AIR) return false
-        val meta = item.itemMeta ?: return false
-        return runCatching { meta.persistentDataContainer.has(toolKey, PersistentDataType.STRING) }.getOrDefault(false)
+    private fun isToolItem(item: ItemStack): Boolean = toolAction(item) != null
+
+    private fun finishTools(player: Player, request: Pending, drops: MutableList<ItemStack>? = null) {
+        request.timeout?.cancel()
+        request.hotbar.finish(player.inventory, drops, ::isToolItem) {
+            player.world.dropItemNaturally(player.location, it)
+        }
     }
 
-    private fun restoreHotbar(player: Player, saved: Array<ItemStack?>?) {
-        if (saved == null) return
-        val inv = player.inventory
-        for (slot in 0..8) {
-            inv.setItem(slot, saved.getOrNull(slot))
+    private fun renewTimeout(player: Player, request: Pending) {
+        request.timeout?.cancel()
+        request.timeout = scope.launch {
+            val timer = coroutineContext.job
+            delay(EDIT_TIMEOUT_MS)
+            suspendSyncFor(player, voiceServer, plugin) {
+                if (request.timeout === timer && pending[player.uniqueId] === request)
+                    cancelLink(player, notify = true)
+            }
         }
     }
 
@@ -417,39 +426,32 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
             player.sendMessage(Component.text("Theatre lights require Minecraft 1.17 or newer.")); return
         }
         cancelLink(player, notify = false)
-        val inv = player.inventory
-        val savedHotbar = Array(9) { slot -> inv.getItem(slot)?.clone() }
-        LightBand.entries.forEachIndexed { idx, b ->
-            val name = Component.text("✦ ${b.label} ✦", bandTextColor(b))
-            val lore = listOf(
-                Component.text("Right-click a light block to set to ${b.label}", NamedTextColor.GRAY),
-                Component.text("Sneak-right-click or click jukebox to finish", NamedTextColor.DARK_GRAY),
-            )
-            inv.setItem(idx, createToolItem(b.name, bandDyeMaterial(b), name, lore))
+        val tools = buildMap {
+            if (theatre) {
+                put(0, createToolItem("THEATRE", lightMaterial!!,
+                    Component.text("Theatre light — place / link", NamedTextColor.GOLD),
+                    listOf(Component.text("Right-click to place a free light or link an existing light"),
+                        Component.text("Click the jukebox or sneak-click air to finish"))))
+                put(8, createToolItem("UNLINK", lightMaterial,
+                    Component.text("Unlink theatre light", NamedTextColor.RED),
+                    listOf(Component.text("Right-click a light to unlink it"))))
+            } else {
+                val finish = Component.text("Sneak-right-click or click jukebox to finish", NamedTextColor.DARK_GRAY)
+                LightBand.entries.forEachIndexed { idx, b ->
+                    put(idx, createToolItem(b.name, bandDyeMaterial(b),
+                        Component.text("✦ ${b.label} ✦", bandTextColor(b)),
+                        listOf(Component.text("Right-click a light block to set to ${b.label}", NamedTextColor.GRAY), finish)))
+                }
+                put(8, createToolItem("UNLINK", Material.BLACK_DYE,
+                    Component.text("✦ Unlink Light / Finish ✦", NamedTextColor.RED),
+                    listOf(Component.text("Right-click a linked light to unlink it", NamedTextColor.GRAY), finish)))
+            }
         }
-        val unlinkItem = createToolItem(
-            "UNLINK",
-            Material.BLACK_DYE,
-            Component.text("✦ Unlink Light / Finish ✦", NamedTextColor.RED),
-            listOf(
-                Component.text("Right-click a linked light to unlink it", NamedTextColor.GRAY),
-                Component.text("Sneak-right-click or click jukebox to finish", NamedTextColor.DARK_GRAY),
-            )
-        )
-        inv.setItem(8, unlinkItem)
-        if (theatre) {
-            for (slot in 0..7) inv.setItem(slot, null)
-            inv.setItem(0, createToolItem("THEATRE", lightMaterial!!,
-                Component.text("Theatre light — place / link", NamedTextColor.GOLD),
-                listOf(Component.text("Right-click to place a free light or link an existing light"),
-                    Component.text("Click the jukebox or sneak-click air to finish"))))
-            inv.setItem(8, createToolItem("UNLINK", lightMaterial,
-                Component.text("Unlink theatre light", NamedTextColor.RED),
-                listOf(Component.text("Right-click a light to unlink it"))))
-        }
-        inv.heldItemSlot = if (unlink) 8 else band.ordinal.coerceIn(0, 7)
-        pending[player.uniqueId] = Pending(jukebox, theatre, unlink, band, savedHotbar)
-        showHighlights(jukebox, durationMs = 180_000L)
+        val selected = if (unlink) 8 else if (theatre) 0 else band.ordinal
+        val request = Pending(jukebox, theatre, band, LightHotbar(player.inventory, tools, selected))
+        pending[player.uniqueId] = request
+        renewTimeout(player, request)
+        showHighlights(jukebox, durationMs = EDIT_TIMEOUT_MS)
         player.sendMessage(
             Component.text(
                 if (theatre) "Right-click a surface or air to place a free theatre light, or an existing light to link it. Slot 9 unlinks. Click the jukebox or sneak-click air to finish." else "Equipped light dyes in your hotbar! Select a dye and right-click lights within 32 blocks to set their type (slot 9 unlinks). Sneak-right-click or click the jukebox when done.",
@@ -460,7 +462,7 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
 
     fun cancelLink(player: Player, notify: Boolean = false) {
         val removed = pending.remove(player.uniqueId) ?: return
-        restoreHotbar(player, removed.savedHotbar)
+        finishTools(player, removed)
         hideHighlights(removed.jukebox)
         if (notify) {
             player.sendMessage(Component.text("Finished configuring lights.", NamedTextColor.GREEN))
@@ -492,11 +494,14 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
     fun unsetAll(jukebox: Block): Int {
         hideHighlights(jukebox)
         val target = Position.of(jukebox)
-        pending.entries.removeIf { (uuid, req) ->
-            if (Position.of(req.jukebox) == target) {
-                Bukkit.getPlayer(uuid)?.let { restoreHotbar(it, req.savedHotbar) }
-                true
-            } else false
+        for ((id, request) in pending) {
+            if (Position.of(request.jukebox) != target) continue
+            val player = Bukkit.getPlayer(id) ?: continue
+            fun restore() {
+                if (pending.remove(id, request)) finishTools(player, request)
+            }
+            if (Bukkit.isPrimaryThread()) restore()
+            else scope.launch { suspendSyncFor(player, voiceServer, plugin) { restore() } }
         }
         envelopes.keys.removeIf { it.jukebox == target }
         bandHistories.keys.removeIf { it.jukebox == target }
@@ -526,20 +531,18 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
         // Vanilla marks air interactions as cancelled when only block use is denied.
         if (event.useItemInHand() == Event.Result.DENY ||
             (event.action == Action.RIGHT_CLICK_BLOCK && event.useInteractedBlock() == Event.Result.DENY)) return
-        if (System.currentTimeMillis() > request.expires) {
-            cancelLink(player, notify = true)
-            return
-        }
         val rightClick = event.action == Action.RIGHT_CLICK_BLOCK || event.action == Action.RIGHT_CLICK_AIR
         if (!rightClick) return
         var lamp = event.clickedBlock
         if (lamp == request.jukebox) {
+            event.isCancelled = true
             cancelLink(player, notify = true)
             return
         }
-        val heldAction = toolAction(player.inventory.itemInMainHand)
+        val heldAction = toolAction(player.inventory.itemInMainHand) ?: return
+        // Never let vanilla place or consume the temporary editor item.
+        event.isCancelled = true
         if (request.theatre && heldAction == "THEATRE" && !player.isSneaking && lamp?.type?.name != "LIGHT") {
-            event.isCancelled = true
             val target = lamp?.getRelative(event.blockFace)
                 ?: player.eyeLocation.let { it.add(it.direction.multiply(4.0)).block }
             if (count(request.jukebox) >= 1024) {
@@ -559,16 +562,11 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
             lamp = target
         }
         if (player.isSneaking && (lamp == null || (!links.containsKey(Position.of(lamp)) && !(if (request.theatre) lamp.type.name == "LIGHT" else LightBlock.supports(lamp.blockData))))) {
-            event.isCancelled = true
             cancelLink(player, notify = true)
             return
         }
-        if (lamp == null) {
-            if (heldAction != null) event.isCancelled = true
-            return
-        }
+        if (lamp == null) return
         if (!links.containsKey(Position.of(lamp)) && !(if (request.theatre) lamp.type.name == "LIGHT" else LightBlock.supports(lamp.blockData))) {
-            if (heldAction != null) event.isCancelled = true
             return
         }
         if (!(player.hasPermission("pv.addon.discs.control") || player.hasPermission("vc.addon.discs.control")) ||
@@ -578,20 +576,17 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
         }
         if (lamp.world != request.jukebox.world || (!request.theatre && lamp.location.distanceSquared(request.jukebox.location) > 32 * 32) ||
             (!request.theatre && request.jukebox.type != Material.JUKEBOX)) {
-            event.isCancelled = true
             player.sendMessage(Component.text(if (request.theatre) "Choose a light in the same world as the jukebox." else "Choose a supported light block within 32 blocks of the jukebox."))
             return
         }
         if (!request.theatre && lamp.type.name == "LIGHT") return
-        val unlink = heldAction == "UNLINK" || (heldAction == null && request.unlink)
-        val band = heldAction?.let { act -> LightBand.entries.firstOrNull { it.name == act } } ?: request.band
+        val unlink = heldAction == "UNLINK"
+        val band = LightBand.entries.firstOrNull { it.name == heldAction } ?: request.band
         if (!unlink && lamp.type == Material.BEACON && links[Position.of(lamp)]?.shutterData == null &&
             BeaconShutter.capture(lamp) == null) {
-            event.isCancelled = true
             player.sendMessage(Component.text("Leave the block directly above the beacon empty for its beam shutter."))
             return
         }
-        event.isCancelled = true
         val key = Position.of(lamp)
         if (!unlink && links[key]?.jukebox?.let { it != Position.of(request.jukebox) } == true) {
             player.sendMessage(Component.text("That light is already linked to another jukebox.")); return
@@ -619,8 +614,8 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
             cancelLink(player, notify = false)
             player.sendMessage(Component.text(if (unlink) "Light unlinked (finished)." else "Light set to ${if (request.theatre) "theatre" else band.label.lowercase()} (finished).", NamedTextColor.GREEN))
         } else {
-            pending[player.uniqueId] = request.copy(expires = System.currentTimeMillis() + 180_000)
-            if (remaining > 0) showHighlights(request.jukebox, durationMs = 180_000L) else hideHighlights(request.jukebox)
+            renewTimeout(player, request)
+            if (remaining > 0) showHighlights(request.jukebox, durationMs = EDIT_TIMEOUT_MS) else hideHighlights(request.jukebox)
             player.sendMessage(Component.text(if (unlink) "Light unlinked ($remaining linked). Sneak-click or click jukebox when done." else "Light set to ${if (request.theatre) "theatre" else band.label} ($remaining linked).", bandTextColor(band)))
         }
     }
@@ -655,11 +650,12 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onDeathTool(event: PlayerDeathEvent) {
         val req = pending.remove(event.entity.uniqueId) ?: return
-        event.drops.removeIf(::isToolItem)
-        req.savedHotbar?.filterNotNull()?.filter { it.type != Material.AIR }?.forEach { event.drops.add(it) }
+        event.itemsToKeep.removeIf(::isToolItem)
+        if (event.keepInventory) event.drops.removeIf(::isToolItem)
+        finishTools(event.entity, req, if (event.keepInventory) null else event.drops)
         hideHighlights(req.jukebox)
     }
 
@@ -999,7 +995,9 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
         highlightJobs.values.forEach { it.cancel() }; highlightJobs.clear()
         highlights.values.flatten().forEach { safeRemove(it.blockDisplay); safeRemove(it.textDisplay) }
         highlights.clear()
-        pending.forEach { (uuid, req) -> Bukkit.getPlayer(uuid)?.let { restoreHotbar(it, req.savedHotbar) } }
+        pending.forEach { (id, request) ->
+            if (pending.remove(id, request)) Bukkit.getPlayer(id)?.let { finishTools(it, request) }
+        }
         pending.clear(); envelopes.clear(); bandHistories.clear(); litLamps.clear(); theatreFades.clear()
     }
 }
