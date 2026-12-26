@@ -55,8 +55,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
     private val idKey = NamespacedKey.fromString("vc-addon-discs:handheld_jukebox_id")!!
     private val bundleMaterial = Material.matchMaterial("BUNDLE")
     private val gson = Gson()
-    private val active = ConcurrentHashMap<UUID, Session>()
-    private var monitor: Job? = null
+    private val active = HandheldSessions()
     private data class DialogSession(val token: UUID, val device: Device, val expires: Long = System.currentTimeMillis() + 120_000)
     private val dialogs = ConcurrentHashMap<UUID, DialogSession>()
 
@@ -98,10 +97,6 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             return true
         }
     }
-    private class Session(val owner: UUID, val device: Device, @Volatile var controls: PlaybackControls, var job: Job? = null) {
-        val restart = java.util.concurrent.atomic.AtomicReference<PlaybackControls?>()
-        @Volatile var audio: Job? = null
-    }
     private class Menu(val device: Device) : InventoryHolder {
         val view: Inventory = Bukkit.createInventory(this, MAX_DISCS, "Handheld Jukebox Queue")
         override fun getInventory(): Inventory = view
@@ -127,18 +122,6 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             shape("CJC", "CSC", "CCC")
             setIngredient('C', copper); setIngredient('J', Material.JUKEBOX); setIngredient('S', shard)
         })
-        monitor = scope.launch {
-            while (isActive) {
-                delay(250)
-                active.entries.toList().forEach { (id, session) ->
-                    val player = Bukkit.getPlayer(session.owner)
-                    if (player == null) stop(id)
-                    else suspendSyncFor(player, voiceServer, plugin) {
-                        if (player.isDead || carried(player, id) == null) stop(id)
-                    }
-                }
-            }
-        }
     }
 
     private fun marked(item: ItemStack?): Boolean = item?.itemMeta?.persistentDataContainer
@@ -191,7 +174,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             return
         }
         val saved = read(item) ?: return
-        val device = active[UUID.fromString(saved.id)]?.device ?: saved
+        val device = active[UUID.fromString(saved.id), event.player.uniqueId]?.device ?: saved
         write(item, device)
         later(event.player) { showControls(event.player, device) }
     }
@@ -271,9 +254,8 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
         val current = device.queue.getOrNull(device.selected)
         val previousId = current?.identifier
         device.replaceQueue(next, current)
-        if (active[UUID.fromString(device.id)] != null &&
-            (current == null || next.none { it.identifier == previousId && it.itemData == current.itemData })) {
-            stop(UUID.fromString(device.id))
+        if (current == null || next.none { it.identifier == previousId && it.itemData == current.itemData }) {
+            active.stop(UUID.fromString(device.id), player.uniqueId)
         }
         write(item, device)
     }
@@ -334,12 +316,35 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             event.isCancelled = true
     }
 
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun onDeviceDropped(event: org.bukkit.event.player.PlayerDropItemEvent) {
+        val item = event.itemDrop.itemStack
+        if (!marked(item)) return
+        val rawId = deviceId(item) ?: return
+        val id = runCatching { UUID.fromString(rawId) }.getOrNull() ?: return
+        val owner = event.player.uniqueId
+        dialogs[owner]?.takeIf { it.device.id == rawId }?.let { dialogs.remove(owner, it) }
+        active.stop(id, owner)
+    }
+
+    private fun stopPlayback(player: Player) {
+        dialogs.remove(player.uniqueId)
+        active.stopAll(player.uniqueId)
+    }
+
     @EventHandler
     fun onQuit(event: org.bukkit.event.player.PlayerQuitEvent) {
-        val menu = event.player.openInventory.topInventory.holder as? Menu
-        if (menu != null) saveQueue(event.player, menu)
-        dialogs.remove(event.player.uniqueId)
-        active.entries.filter { it.value.owner == event.player.uniqueId }.forEach { stop(it.key) }
+        try {
+            val menu = event.player.openInventory.topInventory.holder as? Menu
+            if (menu != null) saveQueue(event.player, menu)
+        } finally {
+            stopPlayback(event.player)
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun stopOnDeath(event: org.bukkit.event.entity.PlayerDeathEvent) {
+        stopPlayback(event.entity)
     }
 
     @EventHandler(priority = EventPriority.LOWEST)
@@ -356,20 +361,20 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
         val device = dialog.device
         val id = UUID.fromString(device.id)
         val item = carried(player, id) ?: return
-        dialogs.remove(player.uniqueId, dialog)
-        val controls = active[id]?.controls
+        if (!dialogs.remove(player.uniqueId, dialog)) return
+        val controls = active[id, player.uniqueId]?.controls
         var page = "refresh"
         when {
             action == "queue_menu" -> { later(player) { openQueue(player, device) }; return }
             action in setOf("volume_menu", "effects_menu", "fx_eq_menu", "seek") -> page = action
             action == "play" -> play(player, device)
-            action == "restart" -> active[id]?.let { session ->
+            action == "restart" -> active[id, player.uniqueId]?.let { session ->
                 session.restart.set(session.controls.copyForRestart())
                 session.audio?.cancel()
             }
             action == "pause" -> controls?.togglePause()
-            action == "stop" -> stop(id)
-            action == "skip" -> { stop(id); if (device.advance()) play(player, device) }
+            action == "stop" -> active.stop(id, player.uniqueId)
+            action == "skip" -> { active.stop(id, player.uniqueId); if (device.advance()) play(player, device) }
             action == "loop" -> device.loop = !device.loop
             action == "shuffle" -> device.shuffle = !device.shuffle
             action.startsWith("volume_") -> {
@@ -433,7 +438,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
 
     private fun showControls(player: Player, device: Device, menu: String = "refresh") {
         if (carried(player, UUID.fromString(device.id)) == null) return
-        val controls = active[UUID.fromString(device.id)]?.controls
+        val controls = active[UUID.fromString(device.id), player.uniqueId]?.controls
         val dialog = DialogSession(UUID.randomUUID(), device)
         dialogs[player.uniqueId] = dialog
         val prefix = "/disc portable ${dialog.token} "
@@ -494,27 +499,34 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
         }
     }
 
-    private fun stop(id: UUID) { active.remove(id)?.job?.cancel() }
-
     private fun play(player: Player, device: Device) {
         val id = UUID.fromString(device.id)
-        stop(id)
-        if (device.queue.isEmpty()) return
+        if (device.queue.isEmpty()) {
+            active.stop(id, player.uniqueId)
+            return
+        }
         device.resetOrder()
-        val session = Session(player.uniqueId, device, PlaybackControls(initialVolume = device.volume, initialFilterConfig = device.effects))
-        active[id] = session
-        session.job = scope.launch(start = CoroutineStart.LAZY) {
+        active.start(scope, player.uniqueId, device, stillCarried = {
+            suspendSyncFor(player, voiceServer, plugin) {
+                player.isOnline && !player.isDead && carried(player, id) != null
+            }
+        }) { session ->
+            // Check ownership again inside the player callback. It may have waited a tick.
+            fun currentItem(): ItemStack? {
+                if (active[id, player.uniqueId] !== session || !player.isOnline || player.isDead) return null
+                return carried(player, id)
+            }
             try {
                 while (isActive) {
                     session.restart.getAndSet(null)?.let { session.controls = it }
                     val song = suspendSyncFor(player, voiceServer, plugin) {
-                        if (carried(player, id) == null) null else device.queue.getOrNull(device.selected)
+                        if (currentItem() == null) null else device.queue.getOrNull(device.selected)
                     } ?: break
                     val track = manager.getTrack(song.identifier).await()
                     if (session.restart.get() != null) continue
                     session.controls.title = track.info.title
                     val destinations = suspendSyncFor(player, voiceServer, plugin) {
-                        if (carried(player, id) == null) return@suspendSyncFor null
+                        if (currentItem() == null) return@suspendSyncFor null
                         val pvPlayer = if (svc?.hasClient(player.uniqueId) != true &&
                             VoiceBridgeCompat.isPlayerListeningOnPv(player.uniqueId, voiceServer)) {
                             voiceServer?.let { player.asVoicePlayer(it) }
@@ -543,7 +555,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                     if (session.restart.get() != null) continue
                     if (session.controls.failure != null) error(session.controls.failure!!)
                     val more = suspendSyncFor(player, voiceServer, plugin) {
-                        val item = carried(player, id) ?: return@suspendSyncFor false
+                        val item = currentItem() ?: return@suspendSyncFor false
                         val hasNext = device.advance()
                         write(item, device)
                         hasNext
@@ -557,20 +569,19 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             catch (e: Exception) {
                 plugin.logger.warning("Handheld jukebox playback failed: ${e.message}")
                 suspendSyncFor(player, voiceServer, plugin) {
+                    if (currentItem() == null) return@suspendSyncFor
                     player.sendMessage(Component.text("Handheld jukebox: ${e.message ?: "Playback failed"}", NamedTextColor.RED))
                 }
-            } finally { active.remove(id, session) }
+            }
         }
-        session.job?.start()
     }
 
     fun shutdown() {
         Bukkit.getOnlinePlayers().forEach { player ->
             if (player.openInventory.topInventory.holder is Menu) player.closeInventory()
         }
-        monitor?.cancel()
         dialogs.clear()
-        active.keys.toList().forEach(::stop)
+        active.stopAll()
         Bukkit.removeRecipe(NamespacedKey(plugin, "handheld_jukebox"))
     }
 }
