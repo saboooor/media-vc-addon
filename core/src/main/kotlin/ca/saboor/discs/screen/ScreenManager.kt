@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.jellyfin.JellyfinClient
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
@@ -298,6 +299,19 @@ class ScreenManager : PluginKoinComponent {
         }
     }
 
+    internal fun onJukeboxPlay(
+        block: Block, identifier: String, artworkUrl: String?, isYouTubeMusic: Boolean, controls: PlaybackControls
+    ) {
+        val screen = getScreenForJukebox(block) ?: return
+        // A restored queue can already be paused before its callbacks are attached.
+        synchronized(playbackLock) {
+            playVideo(screen, identifier, controls.initialPositionMs, artworkUrl, isYouTubeMusic) {
+                controls.transmittedPositionMs
+            }
+            playbacks[screen.name.lowercase(Locale.ROOT)]?.paused = controls.paused
+        }
+    }
+
     fun onJukeboxPlay(
         block: Block,
         identifier: String,
@@ -318,8 +332,9 @@ class ScreenManager : PluginKoinComponent {
 
     fun onJukeboxPause(block: Block, paused: Boolean) {
         val screen = getScreenForJukebox(block) ?: return
-        val player = playbacks[screen.name.lowercase(Locale.ROOT)]?.player ?: return
-        player.isPaused = paused
+        synchronized(playbackLock) {
+            playbacks[screen.name.lowercase(Locale.ROOT)]?.paused = paused
+        }
     }
 
     fun onJukeboxSeek(block: Block, positionMs: Long) {
@@ -355,7 +370,7 @@ class ScreenManager : PluginKoinComponent {
             val started = System.nanoTime()
             val progress = launch {
                 while (isActive) {
-                    if (playbacks[lower] !== request || request.player?.hasRenderedFrame == true) break
+                    if (playbacks[lower] !== request || request.paused || request.player?.hasRenderedFrame == true) break
                     val message = Component.text(
                         "Loading video '${screen.name}': ${stage.get()}… (${(System.nanoTime() - started) / 1_000_000_000}s)",
                         NamedTextColor.YELLOW
@@ -363,7 +378,7 @@ class ScreenManager : PluginKoinComponent {
                     for (viewer in PlayerAudience.nearby(screen.worldName, screen.centerX, screen.centerY,
                         screen.centerZ, config.screen.maxDistance.coerceIn(8, 128).toDouble())) {
                         suspendSyncFor(viewer, null, plugin) {
-                            if (viewer.isOnline && playbacks[lower] === request)
+                            if (viewer.isOnline && playbacks[lower] === request && !request.paused)
                                 viewer.sendActionBar(message)
                         }
                     }
@@ -466,9 +481,8 @@ class ScreenManager : PluginKoinComponent {
                     plugin.slF4JLogger.info(
                         "Screen '${screen.name}' playback starting: source='${VideoPlayer.describeSource(resolvedUrl)}', ffmpeg='$resolvedFfmpegPath'"
                     )
-                    request.player = videoPlayer
                     stage.set("Buffering first frame")
-                    videoPlayer.start(request.positionMs)
+                    request.start(videoPlayer)
                 }
                 if (jellyfin != null) {
                     val tracks = try { JellyfinClient().getSubtitleTracks(jellyfin.first.session, jellyfin.second.mediaId) }
@@ -482,7 +496,7 @@ class ScreenManager : PluginKoinComponent {
                     }
                 }
                 // Keep reporting while FFmpeg opens the stream and decodes its first frame.
-                while (playbacks[lower] === request && !videoPlayer.hasRenderedFrame) delay(250L)
+                while (playbacks[lower] === request && !request.paused && !videoPlayer.hasRenderedFrame) delay(250L)
             } finally {
                 progress.cancel()
                 if (request.player == null) {

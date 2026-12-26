@@ -537,8 +537,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                 val isYouTubeMusic = track.info.author.contains("- Topic", ignoreCase = true) ||
                     identifier.contains("music.youtube.com") || (track.info.uri ?: "").contains("music.youtube.com")
                 screenManager?.onJukeboxPlay(block, if (identifier.startsWith("jellyfin:")) identifier else videoIdentifier,
-                    artworkUrl = track.info.artworkUrl, isYouTubeMusic = isYouTubeMusic,
-                    playbackPositionMs = { controls.transmittedPositionMs }, startPositionMs = controls.initialPositionMs)
+                    artworkUrl = track.info.artworkUrl, isYouTubeMusic = isYouTubeMusic, controls = controls)
                 var lastExistenceCheck = System.currentTimeMillis()
                 var lastRecordReset = System.currentTimeMillis()
                 var lastAudioCheck = System.currentTimeMillis()

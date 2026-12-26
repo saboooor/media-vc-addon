@@ -7,6 +7,16 @@ import java.util.concurrent.ConcurrentHashMap
 internal class ScreenPlaybacks(private val stopSubtitles: (String) -> Unit) {
     class Request(var positionMs: Long) {
         @Volatile var player: VideoPlayer? = null
+        @Volatile var paused = false
+            set(value) {
+                field = value
+                player?.isPaused = value
+            }
+
+        fun start(video: VideoPlayer) {
+            player = video
+            video.start(positionMs, paused)
+        }
     }
 
     private val requests = ConcurrentHashMap<String, Request>()
