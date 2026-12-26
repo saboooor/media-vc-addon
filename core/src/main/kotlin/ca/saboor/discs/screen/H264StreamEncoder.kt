@@ -44,7 +44,7 @@ internal class H264StreamEncoder(
     val encodedHeight = (height + 1) and -2
     private val pool = ArrayBlockingQueue<ByteArray>(3)
     private val pending = ArrayBlockingQueue<ByteArray>(1)
-    @Volatile private var lastOutputNanos = System.nanoTime()
+    private val progress = H264OutputMonitor(TimeUnit.SECONDS.toNanos(3))
     @Volatile private var closed = false
     @Volatile var failed = false
         private set
@@ -76,7 +76,7 @@ internal class H264StreamEncoder(
         thread(isDaemon = true, name = "vcb-h264-output") {
             var number = 0
             val parser = H264AccessUnits { data, key ->
-                lastOutputNanos = System.nanoTime()
+                progress.onOutput(System.nanoTime())
                 if (!closed) output(this, number++, data, key)
             }
             try {
@@ -94,7 +94,11 @@ internal class H264StreamEncoder(
     }
     @Synchronized fun submit(rgb: ByteArray): Boolean {
         if (closed || failed || !process.isAlive) return false
-        if (System.nanoTime() - lastOutputNanos > 3_000_000_000L) { failed = true; close(); return false }
+        if (progress.stalledOnInput(System.nanoTime())) {
+            failed = true
+            close()
+            return false
+        }
         val target = pool.poll() ?: pending.poll() ?: return true // Encoder busy: skip a raw frame, never an encoded dependency.
         rgb.copyInto(target)
         if (!pending.offer(target)) { pending.poll()?.let { pool.offer(it) }; if (!pending.offer(target)) pool.offer(target) }
@@ -102,4 +106,23 @@ internal class H264StreamEncoder(
     }
     override fun close() { closed = true; process.destroyForcibly(); pending.clear(); pool.clear() }
     companion object { private val streams = AtomicInteger() }
+}
+
+/** Only expect output while the source is supplying frames. The encoder can stay idle during buffering. */
+internal class H264OutputMonitor(private val timeoutNanos: Long) {
+    @Volatile private var lastProgress = 0L
+    private var lastInput = 0L
+    private var started = false
+
+    fun onOutput(now: Long) { lastProgress = now }
+
+    // Called by the serialized submit path. Output arrives on the pipe reader thread.
+    fun stalledOnInput(now: Long): Boolean {
+        if (!started || now - lastInput >= timeoutNanos) {
+            started = true
+            lastProgress = now
+        }
+        lastInput = now
+        return now - lastProgress > timeoutNanos
+    }
 }
