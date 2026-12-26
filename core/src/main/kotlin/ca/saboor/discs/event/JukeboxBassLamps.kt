@@ -38,6 +38,8 @@ import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.inventory.InventoryClickEvent
 import org.bukkit.event.inventory.InventoryDragEvent
 import org.bukkit.event.player.PlayerDropItemEvent
+import org.bukkit.event.player.PlayerInteractAtEntityEvent
+import org.bukkit.event.player.PlayerInteractEntityEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.event.player.PlayerSwapHandItemsEvent
@@ -497,11 +499,12 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
         for ((id, request) in pending) {
             if (Position.of(request.jukebox) != target) continue
             val player = Bukkit.getPlayer(id) ?: continue
-            fun restore() {
-                if (pending.remove(id, request)) finishTools(player, request)
+            // The editor can be in another Folia region from the player clearing the lights.
+            scope.launch {
+                suspendSyncFor(player, voiceServer, plugin) {
+                    if (pending.remove(id, request)) finishTools(player, request)
+                }
             }
-            if (Bukkit.isPrimaryThread()) restore()
-            else scope.launch { suspendSyncFor(player, voiceServer, plugin) { restore() } }
         }
         envelopes.keys.removeIf { it.jukebox == target }
         bandHistories.keys.removeIf { it.jukebox == target }
@@ -619,6 +622,18 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
             player.sendMessage(Component.text(if (unlink) "Light unlinked ($remaining linked). Sneak-click or click jukebox when done." else "Light set to ${if (request.theatre) "theatre" else band.label} ($remaining linked).", bandTextColor(band)))
         }
     }
+
+    // Item frames and armor stands can take an item without an inventory click or drop.
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    fun onUseToolOnEntity(event: PlayerInteractEntityEvent) {
+        val player = event.player
+        if (!pending.containsKey(player.uniqueId)) return
+        val item = player.inventory.getItem(event.hand) ?: return
+        if (isToolItem(item)) event.isCancelled = true
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    fun onUseToolAtEntity(event: PlayerInteractAtEntityEvent) = onUseToolOnEntity(event)
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     fun onDropTool(event: PlayerDropItemEvent) {
