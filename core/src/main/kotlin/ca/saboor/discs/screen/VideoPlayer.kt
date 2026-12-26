@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.utils.cleanPlaybackDetail
 import com.github.retrooper.packetevents.PacketEvents
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMapData
 import java.awt.Color
@@ -232,7 +233,7 @@ class VideoPlayer(
                         logger.warn("FFmpeg is not installed or accessible at '$ffmpegPath'. Video streaming is unavailable; displaying track artwork/thumbnail instead. (To enable video, install ffmpeg or configure screen.ffmpeg_path in discs.toml)")
                     }
                 } else if (isImage) {
-                    logger.info("Displaying static image on screen '${screen.name}': $imgUrl")
+                    logger.info("Displaying static image on screen '${screen.name}': ${describeSource(imgUrl)}")
                 }
                 renderImagePlayback(imgUrl)
                 return
@@ -388,8 +389,7 @@ class VideoPlayer(
                     val intentionallyWaiting = isPaused || waitingForPresentation.get() || decodeBuffer?.waitingForBuffer == true
                     if (readMonitor.isStalled(System.nanoTime(), intentionallyWaiting) &&
                         stalled.compareAndSet(false, true)) {
-                        val details = stderrLines.joinToString("\n")
-                            .replace(sourceUrl, describeSource(sourceUrl))
+                        val details = ffmpegDiagnostics(stderrLines, sourceUrl)
                         logger.warn("No video frame received for ${readMonitor.timeoutSeconds} seconds on screen '${screen.name}' " +
                             "(FFmpeg alive=${proc.isAlive}, position=${effectiveStartMs + outputPositionUs.get() / 1000}ms). " +
                             "Restarting decoder. Recent FFmpeg output:\n$details")
@@ -511,8 +511,7 @@ class VideoPlayer(
             currentCoroutineContext().ensureActive()
             if (!stopped.get() && isNetworkStream && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
                 withTimeoutOrNull(2000L) { stderrJob?.join() }
-                val details = stderrLines.joinToString("\n")
-                    .replace(sourceUrl, describeSource(sourceUrl))
+                val details = ffmpegDiagnostics(stderrLines, sourceUrl)
                 val exit = if (!proc.isAlive) runCatching { proc.exitValue() }.getOrNull() else null
                 logger.warn("Video stream ended early on screen '${screen.name}' at ${lastFrameTimestampMs}ms " +
                     "of ${durationMs}ms (FFmpeg exit=$exit). Reopening at the audio position. Recent FFmpeg output:\n$details")
@@ -535,7 +534,7 @@ class VideoPlayer(
                 } catch (_: Exception) {
                     -1
                 }
-                val err = stderrLines.joinToString("\n").ifBlank { "(No stderr output)" }
+                val err = ffmpegDiagnostics(stderrLines, sourceUrl)
                 if (fallbackImageUrl != null) {
                     logger.warn("FFmpeg failed to produce video frames for screen '${screen.name}' (exit code: $exitCode). Stderr:\n$err\nFalling back to track artwork/thumbnail.")
                     isCurrentlyImage = true
@@ -558,7 +557,7 @@ class VideoPlayer(
             if (e is java.io.IOException && (e.message?.contains("Cannot run program") == true || e.message?.contains("error: 2") == true || e.message?.contains("error: 13") == true)) {
                 ffmpegCache[ffmpegPath] = false
                 if (!warnedNoFfmpeg.getAndSet(true)) {
-                    logger.warn("FFmpeg failed to execute: ${e.message}. Video streaming is disabled; displaying track artwork/thumbnail instead.")
+                    logger.warn("FFmpeg failed to execute: ${cleanPlaybackDetail(e.message.orEmpty())}. Video streaming is disabled; displaying track artwork/thumbnail instead.")
                 }
                 val fallback = if (isImage) sourceUrl else fallbackImageUrl
                 if (fallback != null) {
@@ -574,7 +573,8 @@ class VideoPlayer(
                 throw StalledPlayback(lastFrameTimestampMs, "video input interrupted",
                     (lastFrameTimestampMs - effectiveStartMs).coerceAtLeast(0))
             } else if (e !is CancellationException && !stopped.get()) {
-                logger.error("Error during video playback for screen '${screen.name}': ${e.message}", e)
+                logger.error("Error during video playback for screen '${screen.name}' (${e.javaClass.simpleName}): " +
+                    cleanPlaybackDetail(e.message.orEmpty()) + e.stackTrace.joinToString("\n\tat ", prefix = "\n\tat "))
             }
         } finally {
             closeH264()
@@ -588,7 +588,7 @@ class VideoPlayer(
                 if (p.isAlive) p.destroyForcibly()
                 if (!stalled.get() && shouldReportExit(exit, !currentCoroutineContext().isActive, stopped.get()) &&
                     framesRendered > 0L && stderrLines.isNotEmpty()) {
-                    val details = stderrLines.joinToString("\n").replace(sourceUrl, describeSource(sourceUrl))
+                    val details = ffmpegDiagnostics(stderrLines, sourceUrl)
                     logger.warn("FFmpeg exited with code $exit for screen '${screen.name}'. Log:\n$details")
                 }
             }
@@ -683,7 +683,7 @@ class VideoPlayer(
             }
             true
         } catch (e: Exception) {
-            logger.warn("Failed to load image from '$urlStr' for screen '${screen.name}': ${e.message}")
+            logger.warn("Failed to load image from '${describeSource(urlStr)}' for screen '${screen.name}' (${e.javaClass.simpleName})")
             false
         }
     }
@@ -976,9 +976,20 @@ class VideoPlayer(
         internal fun shouldReportExit(exit: Int?, cancelled: Boolean, stopped: Boolean): Boolean =
             exit != null && exit != 0 && !cancelled && !stopped
 
+        internal fun ffmpegDiagnostics(lines: Iterable<String>, source: String): String {
+            val label = describeSource(source)
+            return lines.joinToString("\n") { line ->
+                cleanPlaybackDetail(if (source.isBlank()) line else line.replace(source, label))
+            }.ifBlank { "(No stderr output)" }
+        }
+
         internal fun describeSource(url: String): String = runCatching {
             val uri = URI(url)
-            if (uri.host != null) "${uri.scheme}://${uri.host}${uri.path.orEmpty()}" else File(url).name
+            when {
+                uri.host != null -> "${uri.scheme}://${uri.host}${uri.rawPath.orEmpty()}"
+                uri.scheme == null || uri.scheme.equals("file", true) -> File(uri.rawPath.orEmpty()).name
+                else -> "video source"
+            }
         }.getOrDefault("video source")
 
         private val progressLine = Regex("[a-zA-Z0-9_]+=.*")

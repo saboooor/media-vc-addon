@@ -91,6 +91,15 @@ class PlaybackWebhooksTest {
         assertFalse(PlaybackWebhooks.isYoutube("https://youtube.com.evil.example/watch"))
         assertTrue(PlaybackWebhooks.isYoutube("https://youtu.be/abcdefghijk"))
     }
+    @Test fun `media request diagnostics redact session headers and relative proxy links`() {
+        val message = PlaybackWebhooks.clean("GET /fetch-id?u=https%3A%2F%2Fexample.com%2Fmovie%3Fsig%3Dprivate failed\n" +
+            "Authorization: Basic sensitive\nCookie: session=first; account=second\napi_key=key-value")
+        for (secret in listOf("private", "sensitive", "first", "second", "key-value")) {
+            assertFalse(message.contains(secret), message)
+        }
+        assertTrue(message.contains("failed"))
+    }
+
     @Test fun `only dedicated OAuth prompts can provide pairing details`() {
         assertNull(OauthPrompt.parse("fetch device code response: access_token=secret user_code=ABCD"))
         assertNull(OauthPrompt.parse("OAUTH INTEGRATION: go to https://evil.example/device and enter code ABCD-EFGH"))
