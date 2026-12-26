@@ -1,38 +1,44 @@
 package ca.saboor.discs.utils.extend
 
-import java.lang.reflect.Method
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
 import org.bukkit.Bukkit
 import org.bukkit.Location
+import org.bukkit.Server
 import org.bukkit.entity.Entity
 import org.bukkit.plugin.Plugin
 import org.bukkit.plugin.java.JavaPlugin
 import su.plo.voice.api.server.PlasmoVoiceServer
 import su.plo.voice.discs.utils.extend.suspendSync
 
-private val isFolia: Boolean by lazy {
-    runCatching { Class.forName("io.papermc.paper.threadedregions.RegionizedServer") }.isSuccess
+private val isFolia by lazy {
+    try {
+        Class.forName("io.papermc.paper.threadedregions.RegionizedServer")
+        true
+    } catch (_: ClassNotFoundException) {
+        false
+    }
 }
 
-private val regionSchedulerExecuteMethod: Method? by lazy {
-    if (!isFolia) null else runCatching {
-        val server = Bukkit.getServer()
-        val scheduler = server.javaClass.getMethod("getRegionScheduler").invoke(server)
-        scheduler.javaClass.getMethod("execute", Plugin::class.java, Location::class.java, Runnable::class.java)
-    }.getOrNull()
+// Only resolve these newer API methods when running on Folia.
+private object FoliaSchedulers {
+    val region = Server::class.java.getMethod("getRegionScheduler")
+    val executeAt = region.returnType.getMethod("execute", Plugin::class.java, Location::class.java, Runnable::class.java)
+    val entity = Entity::class.java.getMethod("getScheduler")
+    val executeFor = entity.returnType.getMethod(
+        "execute", Plugin::class.java, Runnable::class.java, Runnable::class.java, Long::class.javaPrimitiveType
+    )
 }
 
-private val getRegionSchedulerMethod: Method? by lazy {
-    if (!isFolia) null else runCatching {
-        Bukkit.getServer().javaClass.getMethod("getRegionScheduler")
-    }.getOrNull()
-}
-
-private val entityGetSchedulerMethod: Method? by lazy {
-    if (!isFolia) null else runCatching {
-        Entity::class.java.getMethod("getScheduler")
-    }.getOrNull()
-}
+/** An accepted task can still be retired if its entity goes away before the next tick. */
+internal suspend fun <T> awaitScheduled(task: () -> T, schedule: (Runnable, Runnable) -> Boolean): T =
+    suspendCancellableCoroutine { result ->
+        val run = Runnable {
+            if (result.isActive) result.resumeWith(runCatching(task))
+        }
+        val retired = Runnable { result.cancel(CancellationException("Entity scheduler retired")) }
+        if (!schedule(run, retired)) retired.run()
+    }
 
 suspend fun <T> suspendSyncAt(
     location: Location,
@@ -40,30 +46,16 @@ suspend fun <T> suspendSyncAt(
     plugin: JavaPlugin,
     task: () -> T
 ): T {
-    if (voiceServer != null) {
-        return voiceServer.minecraftServer.suspendSync(location, task)
-    }
-
-    val deferred = CompletableDeferred<T>()
-    val r = Runnable {
-        try {
-            deferred.complete(task())
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
+    if (voiceServer != null) return voiceServer.minecraftServer.suspendSync(location, task)
+    return awaitScheduled(task) { run, _ ->
+        if (isFolia) {
+            val scheduler = FoliaSchedulers.region.invoke(Bukkit.getServer())
+            FoliaSchedulers.executeAt.invoke(scheduler, plugin, location, run)
+        } else {
+            Bukkit.getScheduler().runTask(plugin, run)
         }
+        true
     }
-
-    if (isFolia && getRegionSchedulerMethod != null && regionSchedulerExecuteMethod != null) {
-        try {
-            val server = Bukkit.getServer()
-            val scheduler = getRegionSchedulerMethod!!.invoke(server)
-            regionSchedulerExecuteMethod!!.invoke(scheduler, plugin, location, r)
-            return deferred.await()
-        } catch (_: Throwable) {}
-    }
-
-    Bukkit.getScheduler().runTask(plugin, r)
-    return deferred.await()
 }
 
 suspend fun <T> suspendSyncFor(
@@ -72,32 +64,14 @@ suspend fun <T> suspendSyncFor(
     plugin: JavaPlugin,
     task: () -> T
 ): T {
-    if (voiceServer != null) {
-        return voiceServer.minecraftServer.suspendSync(entity, task)
-    }
-
-    val deferred = CompletableDeferred<T>()
-    val r = Runnable {
-        try {
-            deferred.complete(task())
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
+    if (voiceServer != null) return voiceServer.minecraftServer.suspendSync(entity, task)
+    return awaitScheduled(task) { run, retired ->
+        if (isFolia) {
+            val scheduler = FoliaSchedulers.entity.invoke(entity)
+            FoliaSchedulers.executeFor.invoke(scheduler, plugin, run, retired, 1L) as Boolean
+        } else {
+            Bukkit.getScheduler().runTask(plugin, run)
+            true
         }
     }
-
-    if (isFolia && entityGetSchedulerMethod != null) {
-        try {
-            val scheduler = entityGetSchedulerMethod!!.invoke(entity)
-            val execMethod = scheduler.javaClass.methods.firstOrNull {
-                it.name == "execute" && it.parameterCount == 4
-            }
-            if (execMethod != null) {
-                execMethod.invoke(scheduler, plugin, r, null, 1L)
-                return deferred.await()
-            }
-        } catch (_: Throwable) {}
-    }
-
-    Bukkit.getScheduler().runTask(plugin, r)
-    return deferred.await()
 }
