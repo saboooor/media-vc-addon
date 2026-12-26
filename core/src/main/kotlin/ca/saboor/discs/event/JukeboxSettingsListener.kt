@@ -2,6 +2,7 @@ package ca.saboor.discs.event
 
 import ca.saboor.discs.command.subcommand.PlaylistCommand
 import ca.saboor.discs.screen.ScreenManager
+import ca.saboor.discs.settings.JukeboxPayload
 import ca.saboor.discs.settings.SavedJukeboxSettings
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
@@ -19,7 +20,6 @@ import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.event.world.ChunkLoadEvent
 import org.bukkit.event.world.ChunkUnloadEvent
 import org.bukkit.inventory.ItemStack
-import org.bukkit.persistence.PersistentDataType
 import org.koin.core.component.inject
 import su.plo.voice.discs.AddonKeys
 import su.plo.voice.discs.event.JukeboxEventListener
@@ -35,6 +35,7 @@ class JukeboxSettingsListener(
     private val screens: ScreenManager,
 ) : Listener, PluginKoinComponent {
     private val scope: CoroutineScope by inject()
+    private val payload = JukeboxPayload(AddonKeys.jukeboxSettingsKey)
     private val pending = ConcurrentHashMap<Block, SavedJukeboxSettings>()
 
     private fun capture(block: Block): SavedJukeboxSettings {
@@ -88,7 +89,7 @@ class JukeboxSettingsListener(
 
     private fun savedItem(item: ItemStack, settings: SavedJukeboxSettings): ItemStack {
         item.editMeta { meta ->
-            meta.persistentDataContainer.set(AddonKeys.jukeboxSettingsKey, PersistentDataType.STRING, settings.encode())
+            payload.write(meta.persistentDataContainer, settings.encode())
             meta.lore((meta.lore() ?: emptyList()) + Component.text("Saved jukebox settings", NamedTextColor.GRAY))
         }
         return item
@@ -97,8 +98,7 @@ class JukeboxSettingsListener(
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onPlace(event: BlockPlaceEvent) {
         if (event.blockPlaced.type != Material.JUKEBOX) return
-        val json = event.itemInHand.itemMeta?.persistentDataContainer
-            ?.get(AddonKeys.jukeboxSettingsKey, PersistentDataType.STRING) ?: return
+        val json = event.itemInHand.itemMeta?.persistentDataContainer?.let(payload::read) ?: return
         val settings = SavedJukeboxSettings.decode(json) ?: return
         apply(event.blockPlaced, settings)
         write(event.blockPlaced, settings)
@@ -137,12 +137,12 @@ class JukeboxSettingsListener(
     private fun write(block: Block, settings: SavedJukeboxSettings) {
         if (block.type != Material.JUKEBOX) return
         val state = block.state as? TileState ?: return
-        state.persistentDataContainer.set(AddonKeys.jukeboxSettingsKey, PersistentDataType.STRING, settings.encode())
+        payload.write(state.persistentDataContainer, settings.encode())
         state.update(false, false)
     }
     private fun restore(block: Block) {
         val state = block.state as? TileState ?: return
-        val json = state.persistentDataContainer.get(AddonKeys.jukeboxSettingsKey, PersistentDataType.STRING) ?: return
+        val json = payload.read(state.persistentDataContainer) ?: return
         SavedJukeboxSettings.decode(json)?.let { apply(block, it) }
     }
     @EventHandler(priority = EventPriority.LOWEST) fun onLoad(event: ChunkLoadEvent) {
