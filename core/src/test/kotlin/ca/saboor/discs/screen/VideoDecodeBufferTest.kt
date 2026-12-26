@@ -43,6 +43,29 @@ class VideoDecodeBufferTest {
         } finally { producer.cancelAndJoin() }
     }
 
+    @Test fun `a closed decode queue only reports actual replacement frames`() = runBlocking {
+        for (fail in listOf(false, true)) {
+            val buffer = VideoDecodeBuffer(6, 18)
+            var decoded = 0
+            buffer.decode {
+                when (decoded++) {
+                    0 -> 0L
+                    1 -> 40L
+                    else -> if (fail) throw IOException("Decoder failed") else null
+                }
+            }
+            val first = buffer.frames.receive()
+            assertTrue(buffer.hasQueuedFrames, "A second frame is still queued after the decoder exits")
+            buffer.release(first)
+            val last = buffer.frames.receive()
+            assertFalse(buffer.hasQueuedFrames, "The last frame has no replacement")
+            buffer.release(last)
+            val end = buffer.frames.receiveCatching()
+            assertTrue(end.isClosed)
+            assertEquals(fail, end.exceptionOrNull() is IOException)
+        }
+    }
+
     @Test fun `decoder failure reaches presentation after queued frames`() = runBlocking {
         val buffer = VideoDecodeBuffer(6)
         val producer = launch {

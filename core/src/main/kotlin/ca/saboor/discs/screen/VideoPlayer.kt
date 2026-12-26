@@ -315,7 +315,6 @@ class VideoPlayer(
         var framesDelivered = 0L
         val decodedFrames = AtomicLong()
         val firstDecodedAtNanos = AtomicLong()
-        val delivery = VideoFrameDelivery(refreshNanos = TimeUnit.SECONDS.toNanos(1) / fps)
         var lastLagWarning: Long? = null
         var watchdogJob: Job? = null
         var decoderJob: Job? = null
@@ -460,17 +459,20 @@ class VideoPlayer(
                         currentCoroutineContext().ensureActive()
                         if (stopped.get()) break
                         val audioMs = audioClock() ?: 0L
-                        val now = System.nanoTime()
-                        val lagMs = audioMs - videoMs
-                        if (delivery.shouldDrop(videoMs, audioMs, now, buffer.hasQueuedFrames)) continue
-                        if (VideoAudioSync.stale(videoMs, audioMs) &&
-                            (lastLagWarning == null || now - lastLagWarning!! >= TimeUnit.SECONDS.toNanos(30))) {
-                            lastLagWarning = now
-                            val elapsed = (now - firstDecodedAtNanos.get()).coerceAtLeast(1_000_000_000L) / 1_000_000_000.0
-                            val rates = String.format(Locale.US, "decoded=%.1f FPS, delivered=%.1f FPS",
-                                decodedFrames.get() / elapsed, framesDelivered / elapsed)
-                            logger.warn("Video on screen '${screen.name}' is ${lagMs}ms behind audio; " +
-                                "skipping stale queued frames ($rates)")
+                        when (VideoAudioSync.delivery(videoMs, audioMs) { buffer.hasQueuedFrames }) {
+                            VideoAudioSync.Delivery.SHOW -> Unit
+                            VideoAudioSync.Delivery.DROP -> continue
+                            VideoAudioSync.Delivery.SHOW_LATE -> {
+                                val now = System.nanoTime()
+                                if (lastLagWarning == null || now - lastLagWarning >= TimeUnit.SECONDS.toNanos(30)) {
+                                    lastLagWarning = now
+                                    val elapsed = (now - firstDecodedAtNanos.get()).coerceAtLeast(1_000_000_000L) / 1_000_000_000.0
+                                    val rates = String.format(Locale.US, "decoded=%.1f FPS, delivered=%.1f FPS",
+                                        decodedFrames.get() / elapsed, framesDelivered / elapsed)
+                                    logger.warn("Video on screen '${screen.name}' is ${audioMs - videoMs}ms behind audio " +
+                                        "with no newer frame queued ($rates)")
+                                }
+                            }
                         }
                     }
                     hasRenderedFrame = true
