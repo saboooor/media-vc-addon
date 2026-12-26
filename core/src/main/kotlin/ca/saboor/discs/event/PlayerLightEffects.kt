@@ -2,6 +2,7 @@ package ca.saboor.discs.event
 
 import ca.saboor.discs.utils.PlayerAudience
 import ca.saboor.discs.visualizer.LightBlockFrame
+import ca.saboor.discs.visualizer.LightSectionDelivery
 import com.github.retrooper.packetevents.util.Vector3i
 import ca.saboor.discs.settings.LightEffectPreferences
 import java.io.File
@@ -60,23 +61,30 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
     }
 
     private val reportedFrameFailure = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val deliveries = HashMap<LightBlockFrame.Section, LightSectionDelivery<Viewer>>()
+
     internal fun publishFrame(blocks: Map<JukeboxBassLamps.Position, String>) {
-        val completed = LightBlockFrame(blocks.filterKeys { it in masks.blocks })
+        val previous = frame
+        val completed = if (previous.blocks == blocks) previous else LightBlockFrame(blocks.filterKeys { it in masks.blocks })
         frame = completed
+        deliveries.keys.retainAll(completed.sections.keys)
+        if (completed.sections.isEmpty()) return
         val manager = PacketEvents.getAPI().playerManager
         for ((section, entries) in completed.sections) {
-            val viewers = PlayerAudience.nearby(section.world, section.x * 16.0 + 8, section.y * 16.0 + 8, section.z * 16.0 + 8, 96.0)
-                .filter { enabled(it) && PlayerAudience.canReceiveScreen(it) }
-            if (viewers.isEmpty()) continue
-            val packet = WrapperPlayServerMultiBlockChange(Vector3i(section.x, section.y, section.z), false,
-                entries.map { (pos, data) ->
-                    WrapperPlayServerMultiBlockChange.EncodedBlock(WrappedBlockState.getByString(data), pos.x, pos.y, pos.z)
-                }.toTypedArray())
-            // Bypass this listener: the complete frame is already filtered to opted-in players.
-            viewers.forEach { player ->
-                runCatching { manager.sendPacketSilently(player, packet) }.onFailure { error ->
+            val nearby = PlayerAudience.nearby(section.world, section.x * 16.0 + 8, section.y * 16.0 + 8, section.z * 16.0 + 8, 96.0)
+            val delivery = deliveries.getOrPut(section) { LightSectionDelivery() }
+            var packet: WrapperPlayServerMultiBlockChange? = null
+            delivery.deliver(nearby, completed.changed(section, previous), session = { player ->
+                viewers[player.uniqueId]?.takeIf { it.enabled && it.world == section.world && PlayerAudience.canReceiveScreen(player) }
+            }) { player ->
+                // Keep the full section together, and build it only when at least one viewer needs it.
+                val update = packet ?: WrapperPlayServerMultiBlockChange(Vector3i(section.x, section.y, section.z), false,
+                    entries.map { (pos, data) ->
+                        WrapperPlayServerMultiBlockChange.EncodedBlock(WrappedBlockState.getByString(data), pos.x, pos.y, pos.z)
+                    }.toTypedArray()).also { packet = it }
+                runCatching { manager.sendPacketSilently(player, update) }.onFailure { error ->
                     if (reportedFrameFailure.compareAndSet(false, true)) plugin.slF4JLogger.error("Could not send a complete light frame", error)
-                }
+                }.isSuccess
             }
         }
     }
@@ -96,6 +104,9 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
     }
     @EventHandler fun onJoin(event: PlayerJoinEvent) { update(event.player) }
     @EventHandler fun onWorld(event: PlayerChangedWorldEvent) { update(event.player) }
+    @EventHandler fun onRespawn(event: PlayerRespawnEvent) {
+        viewers.computeIfPresent(event.player.uniqueId) { _, viewer -> viewer.copy() }
+    }
     @EventHandler fun onQuit(event: PlayerQuitEvent) { viewers.remove(event.player.uniqueId); warned.remove(event.player.uniqueId) }
     @EventHandler(ignoreCancelled = true) fun onCommand(event: PlayerCommandPreprocessEvent) {
         val args = event.message.trim().split(Regex("\\s+"))
