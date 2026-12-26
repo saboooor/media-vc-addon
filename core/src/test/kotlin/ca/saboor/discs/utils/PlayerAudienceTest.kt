@@ -116,11 +116,17 @@ class PlayerAudienceTest {
         assertFalse(PlayerAudience.canReceiveScreen(next))
         PlayerAudience.levelReady(id, next)
         PlayerAudience.onMove(PlayerMoveEvent(first, location, location.clone().apply { yaw = 90f }))
+        PlayerAudience.onTeleport(PlayerTeleportEvent(first, location, location.clone().add(100.0, 0.0, 0.0)))
+        assertSame(next, PlayerAudience.viewer(id)?.player)
+        PlayerAudience.onRespawn(PlayerRespawnEvent(first, location, false, false, ImmutableSet.builder()))
+        PlayerAudience.onWorld(PlayerChangedWorldEvent(first, location.world!!))
         PlayerAudience.onQuit(PlayerQuitEvent(first, Component.empty(), PlayerQuitEvent.QuitReason.DISCONNECTED))
         assertTrue(PlayerAudience.canReceiveScreen(next))
         assertSame(next, PlayerAudience.viewer(id)?.player)
         PlayerAudience.onQuit(PlayerQuitEvent(next, Component.empty(), PlayerQuitEvent.QuitReason.DISCONNECTED))
         PlayerAudience.levelReady(id, next)
+        PlayerAudience.onTeleport(PlayerTeleportEvent(next, location, location))
+        assertNull(PlayerAudience.viewer(id))
         assertFalse(PlayerAudience.canReceiveScreen(next))
     }
 }

@@ -33,7 +33,7 @@ object PlayerAudience : Listener {
     private val entries = ConcurrentHashMap<UUID, Viewer>()
     private val positions = SpatialIndex<UUID, Viewer>()
     private val worldNames = ConcurrentHashMap<String, String>()
-    // The client creates a new level after join, world change and respawn. Keep each
+    // Wait for the client after join, world change and respawn. Keep each
     // acknowledgement on its own session, even if a player reconnects with the same UUID.
     private class ScreenSession(val player: Player, @Volatile var ready: Boolean = false)
     private val screenReady = ConcurrentHashMap<UUID, ScreenSession>()
@@ -44,7 +44,8 @@ object PlayerAudience : Listener {
         session(id, player)?.ready = true
     }
 
-    private fun awaitLevel(player: Player, location: Location) {
+    private fun awaitLevel(player: Player, location: Location, joining: Boolean = false) {
+        if (!joining && session(player.uniqueId, player) == null) return
         screenReady[player.uniqueId] = ScreenSession(player)
         update(player, location)
     }
@@ -65,6 +66,8 @@ object PlayerAudience : Listener {
         plugin.server.pluginManager.registerEvents(this, plugin)
     }
     private fun update(player: Player, location: Location) {
+        // Teleports and vehicle movement reach this path independently of onMove.
+        if (session(player.uniqueId, player) == null) return
         val world = location.world ?: return
         val viewer = Viewer(player, world.name, world.uid.toString(), location.x, location.y, location.z, System.nanoTime())
         entries[player.uniqueId] = viewer
@@ -97,7 +100,7 @@ object PlayerAudience : Listener {
         }
         samplePassengers(event.vehicle)
     }
-    @EventHandler fun onJoin(event: PlayerJoinEvent) = awaitLevel(event.player, event.player.location)
+    @EventHandler fun onJoin(event: PlayerJoinEvent) = awaitLevel(event.player, event.player.location, joining = true)
     @EventHandler fun onWorld(event: PlayerChangedWorldEvent) = awaitLevel(event.player, event.player.location)
     @EventHandler fun onQuit(event: PlayerQuitEvent) {
         val id = event.player.uniqueId
