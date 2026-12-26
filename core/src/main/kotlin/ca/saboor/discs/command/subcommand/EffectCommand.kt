@@ -7,6 +7,7 @@ import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.GameMode
 import org.bukkit.Material
 import org.bukkit.command.CommandSender
+import org.bukkit.entity.Player
 import org.koin.core.component.inject
 import org.koin.dsl.module
 import su.plo.slib.api.permission.PermissionDefault
@@ -33,7 +34,8 @@ class EffectCommand : SubCommand() {
     private val controlCommand: ControlCommand by inject()
 
     override fun checkCanExecute(sender: CommandSender): Boolean =
-        (sender.hasPermission("pv.addon.discs.effect") || sender.hasPermission("vc.addon.discs.effect")) &&
+        sender is Player && sender.gameMode != GameMode.SPECTATOR &&
+            (sender.hasPermission("pv.addon.discs.effect") || sender.hasPermission("vc.addon.discs.effect")) &&
             controlCommand.checkCanExecute(sender)
 
     private val validOptions = listOf(
@@ -46,7 +48,7 @@ class EffectCommand : SubCommand() {
             return
         }
 
-        if (!checkCanExecute(player) || player.gameMode == GameMode.SPECTATOR) {
+        if (!checkCanExecute(player)) {
             player.sendMessage(Component.text("No permission to control this jukebox.", NamedTextColor.RED))
             return
         }
@@ -154,6 +156,7 @@ class EffectCommand : SubCommand() {
     }
 
     override fun suggest(source: CommandSender, arguments: Array<out String>): List<String> {
+        if (!checkCanExecute(source)) return emptyList()
         if (arguments.size == 3 && arguments[1] == "tempo") return listOf("0.8", "1.0", "1.25")
         if (arguments.size == 3 && arguments[1] == "pitch") return listOf("-12", "-2", "0", "2", "12")
         if (arguments.size == 2) {

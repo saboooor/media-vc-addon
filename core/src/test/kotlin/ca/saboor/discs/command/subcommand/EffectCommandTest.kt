@@ -54,6 +54,8 @@ class EffectCommandTest {
             for (permission in permissions.toList()) {
                 permissions.remove(permission)
                 assertFalse(command.checkCanExecute(player))
+                assertTrue(command.suggest(player, arrayOf("effect", "e")).isEmpty())
+                assertTrue(command.suggest(player, arrayOf("effect", "tempo", "")).isEmpty())
                 command.execute(player, arrayOf("effect", "echo"))
                 assertFalse(jukeboxes.filterConfig(block).echo)
                 permissions.add(permission)
@@ -61,7 +63,10 @@ class EffectCommandTest {
             permissions.clear()
             permissions.addAll(listOf("pv.addon.discs.control", "pv.addon.discs.play", "pv.addon.discs.effect"))
             assertTrue(command.checkCanExecute(player))
+            assertTrue("echo" in command.suggest(player, arrayOf("effect", "e")))
             gameMode = GameMode.SPECTATOR
+            assertFalse(command.checkCanExecute(player))
+            assertTrue(command.suggest(player, arrayOf("effect", "")).isEmpty())
             command.execute(player, arrayOf("effect", "echo"))
             assertFalse(jukeboxes.filterConfig(block).echo)
         } finally {
