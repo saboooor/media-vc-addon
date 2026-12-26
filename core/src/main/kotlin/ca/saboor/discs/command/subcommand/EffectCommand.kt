@@ -4,15 +4,24 @@ import ca.saboor.discs.audio.AudioFilterConfig
 import ca.saboor.discs.audio.EqPreset
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
+import org.bukkit.GameMode
 import org.bukkit.Material
 import org.bukkit.command.CommandSender
 import org.koin.core.component.inject
+import org.koin.dsl.module
 import su.plo.slib.api.permission.PermissionDefault
 import su.plo.voice.discs.command.SubCommand
 import su.plo.voice.discs.event.JukeboxEventListener
 import su.plo.voice.discs.utils.extend.asPlayer
 
 class EffectCommand : SubCommand() {
+
+    companion object {
+        fun bindings(jukeboxes: JukeboxEventListener, controls: ControlCommand) = module {
+            single { jukeboxes }
+            single { controls }
+        }
+    }
 
     override val name: String = "effect"
 
@@ -22,6 +31,10 @@ class EffectCommand : SubCommand() {
 
     private val jukeboxes: JukeboxEventListener by inject()
     private val controlCommand: ControlCommand by inject()
+
+    override fun checkCanExecute(sender: CommandSender): Boolean =
+        (sender.hasPermission("pv.addon.discs.effect") || sender.hasPermission("vc.addon.discs.effect")) &&
+            controlCommand.checkCanExecute(sender)
 
     private val validOptions = listOf(
         "gui", "clear", "tempo", "pitch", "lowpass", "highpass", "8d", "echo", "underwater", "tremolo", "vibrato", "nightcore", "vaporwave"
@@ -33,7 +46,7 @@ class EffectCommand : SubCommand() {
             return
         }
 
-        if (!controlCommand.checkCanExecute(player)) {
+        if (!checkCanExecute(player) || player.gameMode == GameMode.SPECTATOR) {
             player.sendMessage(Component.text("No permission to control this jukebox.", NamedTextColor.RED))
             return
         }

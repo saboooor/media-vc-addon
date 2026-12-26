@@ -282,6 +282,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
             it.start()
         }
         val controlCommand = ControlCommand(jukeboxEventListener, playlistCommand, visualizerCommand)
+        KOIN_INSTANCE.loadModules(listOf(EffectCommand.bindings(jukeboxEventListener, controlCommand)))
         val hologramCommand = HologramCommand(jukeboxEventListener, controlCommand, visualizerCommand)
         server.pluginManager.registerEvents(controlCommand, this)
         server.pluginManager.registerEvents(playlistCommand, this)
