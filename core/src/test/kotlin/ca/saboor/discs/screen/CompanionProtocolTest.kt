@@ -5,6 +5,64 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class CompanionProtocolTest {
+    @Test fun `an extra screen keeps its maps until the viewer has a free decoder`() {
+        val subscriptions = ScreenSubscriptions()
+        val viewer = UUID.randomUUID()
+        for (id in 1..8) assertTrue(subscriptions.join(id, viewer))
+        assertTrue(subscriptions.available(1, viewer))
+        assertFalse(subscriptions.available(9, viewer))
+        assertFalse(subscriptions.join(9, viewer))
+        assertFalse(subscriptions.contains(9, viewer))
+        assertTrue(subscriptions.join(9, UUID.randomUUID()))
+        assertTrue(subscriptions.contains(8, viewer))
+
+        assertEquals(listOf(viewer), subscriptions.departed(4, emptySet()))
+        assertTrue(subscriptions.available(9, viewer))
+        assertTrue(subscriptions.join(9, viewer))
+        assertFalse(subscriptions.join(10, viewer))
+        subscriptions.retire(3)
+        assertTrue(subscriptions.join(10, viewer))
+        subscriptions.forget(viewer)
+        for (id in 11..18) assertTrue(subscriptions.join(id, viewer))
+    }
+
+    @Test fun `simultaneous screens cannot claim the same free slot`() {
+        val subscriptions = ScreenSubscriptions()
+        val viewer = UUID.randomUUID()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            repeat(7) { assertTrue(subscriptions.join(it, viewer)) }
+            val start = java.util.concurrent.CountDownLatch(1)
+            val attempts = (8..39).map { anchor ->
+                pool.submit<Boolean> {
+                    start.await()
+                    subscriptions.join(anchor, viewer)
+                }
+            }
+            start.countDown()
+            assertEquals(1, attempts.count { it.get(10, java.util.concurrent.TimeUnit.SECONDS) })
+            subscriptions.clear()
+            assertTrue(subscriptions.join(40, viewer))
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun `full and existing screens send no extra layout and failed sends leave room for retry`() {
+        val subscriptions = ScreenSubscriptions()
+        val viewer = UUID.randomUUID()
+        var layouts = 0
+        repeat(7) { assertTrue(subscriptions.subscribe(it, viewer) { layouts++ }) }
+        assertThrows(IllegalStateException::class.java) {
+            subscriptions.subscribe(7, viewer) { error("disconnected") }
+        }
+        assertFalse(subscriptions.contains(7, viewer))
+        assertTrue(subscriptions.subscribe(7, viewer) { layouts++ })
+        assertTrue(subscriptions.subscribe(7, viewer) { layouts++ })
+        assertFalse(subscriptions.subscribe(8, viewer) { layouts++ })
+        assertEquals(8, layouts)
+    }
+
     @Test fun `metadata is sent once per viewer and level and cleanup only reaches current subscribers`() {
         val subscriptions = ScreenSubscriptions()
         val a = UUID.randomUUID()
