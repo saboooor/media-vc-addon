@@ -147,7 +147,10 @@ class VideoPlayer(
     private val rgbEncoder = CompanionFrameEncoder()
     private val tileDeltas = Array(rows) { Array(cols) { MapTileDelta() } }
     private val rgbTiles = Array(rows) { Array(cols) { RgbTileCache() } }
-    private val companionRecipients = FrameRecipients<Player>()
+    private val companionAnchor = screen.flatMapIds.firstOrNull()
+    private val companionRecipients = FrameRecipients<Player> { viewer ->
+        companionAnchor != null && CompanionScreens.subscribed(companionAnchor, viewer)
+    }
     private val promptedCompanionPlayers = ConcurrentHashMap.newKeySet<UUID>()
     private var audienceChecked = Long.MIN_VALUE
     private var cachedAudience: List<Player> = emptyList()
@@ -695,6 +698,7 @@ class VideoPlayer(
             val screenRadius = kotlin.math.hypot(cols.toDouble(), rows.toDouble()) * 0.5
             cachedAudience = ca.saboor.discs.utils.PlayerAudience.nearby(
                 screen.worldName, screen.centerX, screen.centerY, screen.centerZ, maxDistance.toDouble() + screenRadius)
+            if (companionRgb && companionAnchor != null) CompanionScreens.retainViewers(companionAnchor, cachedAudience)
             audienceChecked = now
         }
         return cachedAudience.filter(ca.saboor.discs.utils.PlayerAudience::canReceiveScreen)
@@ -744,6 +748,8 @@ class VideoPlayer(
                 }
             } catch (e: Exception) {
                 h264Failed = true; closeH264()
+                // A stale RGB texture would cover the palette fallback.
+                companionAnchor?.let(CompanionScreens::clear)
                 logger.debug("RGB screen encoding failed; palette fallback remains available", e)
             }
         }
@@ -900,8 +906,8 @@ class VideoPlayer(
         companionRecipients.clear()
         audienceChecked = Long.MIN_VALUE
         mapViewers.update(emptyList())
-        // Also release overrides held by clients that have already left viewing range.
-        for (mapId in screen.flatMapIds) CompanionScreens.clear(mapId)
+        // The companion releases the entire texture and all its tiles by anchor.
+        companionAnchor?.let(CompanionScreens::clear)
         val players = getNearbyPlayers()
         if (players.isEmpty()) return
 
