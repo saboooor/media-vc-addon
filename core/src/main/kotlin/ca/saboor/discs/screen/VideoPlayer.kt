@@ -606,6 +606,8 @@ class VideoPlayer(
             return
         }
 
+        // The player may have paused while the image was downloading.
+        awaitResume()
         hasRenderedFrame = true
         val initialPlayers = getNearbyPlayers()
         sliceAndSend(rawFrameBuffer, initialPlayers, imgWidth, imgHeight)
