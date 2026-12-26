@@ -54,9 +54,18 @@ public class ScreensClient implements ClientModInitializer {
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> reset());
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.level != level) { reset(); level = client.level; }
-            // Bukkit advertises its plugin channels after the play connection is established.
-            if (++ticks % 100 == 0 && ClientPlayNetworking.canSend(HelloPayload.TYPE)) ClientPlayNetworking.send(new HelloPayload());
+            if (level != null && helloDue() && ClientPlayNetworking.canSend(HelloPayload.TYPE)) {
+                ClientPlayNetworking.send(new HelloPayload());
+            }
         });
+    }
+
+    // Check on the first world tick, then every five seconds in case the plugin reloaded.
+    static boolean helloDue() { return ticks++ % 100 == 0; }
+
+    // Bukkit can advertise its channels after login. Wait for the client tick before sending.
+    static void channelsRegistered(List<Identifier> channels) {
+        if (channels.contains(HelloPayload.TYPE.id())) ticks = 0;
     }
 
     /** Called on the render thread before drawing, independently of the 20 Hz game tick. */
