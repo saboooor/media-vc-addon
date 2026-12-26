@@ -31,6 +31,57 @@ class MapTileDeltaTest {
         assertNull(delta.update(frame))
     }
 
+    @Test fun `inner rows can extend both edges and packets never alias the cache`() {
+        val delta = MapTileDelta()
+        val colors = ByteArray(128 * 128)
+        delta.update(colors)
+        colors[128 + 50] = 1
+        colors[2 * 128 + 12] = 2
+        colors[3 * 128 + 97] = 3
+        colors[4 * 128 + 50] = 4
+        val region = delta.update(colors)!!
+        assertEquals(listOf(12, 1, 86, 4), listOf(region.x, region.y, region.width, region.height))
+        region.colors.fill(99)
+        assertNull(delta.update(colors))
+        colors[0] = 5
+        colors[127] = 6
+        val row = delta.update(colors)!!
+        assertArrayEquals(colors.copyOfRange(0, 128), row.colors)
+        row.colors.fill(99)
+        assertNull(delta.update(colors))
+    }
+
+    @Test fun `packet bounds and contents match a full scan across random edits`() {
+        val random = Random(83)
+        val delta = MapTileDelta()
+        val colors = ByteArray(128 * 128)
+        delta.update(colors)
+        repeat(200) { step ->
+            val previous = colors.copyOf()
+            val left = random.nextInt(128)
+            val top = random.nextInt(128)
+            val right = random.nextInt(left, 128)
+            val bottom = random.nextInt(top, 128)
+            repeat(step % 31) {
+                val x = random.nextInt(left, right + 1)
+                val y = random.nextInt(top, bottom + 1)
+                colors[y * 128 + x] = random.nextInt(256).toByte()
+            }
+            val edits = colors.indices.filter { previous[it] != colors[it] }
+            val region = delta.update(colors)
+            if (edits.isEmpty()) assertNull(region)
+            else {
+                val x = edits.minOf { it % 128 }
+                val y = edits.first() / 128
+                val width = edits.maxOf { it % 128 } - x + 1
+                val height = edits.last() / 128 - y + 1
+                val expected = ByteArray(width * height) { colors[(y + it / width) * 128 + x + it % width] }
+                assertEquals(listOf(x, y, width, height), listOf(region!!.x, region.y, region.width, region.height))
+                assertArrayEquals(expected, region.colors)
+            }
+        }
+    }
+
     @Test fun `client reconstructs exact frames through sparse changes full changes and unchanged frames`() {
         val delta = MapTileDelta()
         val source = ByteArray(16384)
