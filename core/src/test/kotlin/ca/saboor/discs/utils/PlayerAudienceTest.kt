@@ -1,5 +1,6 @@
 package ca.saboor.discs.utils
 
+import com.google.common.collect.ImmutableSet
 import java.lang.reflect.Proxy
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -7,9 +8,11 @@ import net.kyori.adventure.text.Component
 import org.bukkit.Location
 import org.bukkit.World
 import org.bukkit.entity.Player
+import org.bukkit.event.player.PlayerChangedWorldEvent
 import org.bukkit.event.player.PlayerJoinEvent
 import org.bukkit.event.player.PlayerMoveEvent
 import org.bukkit.event.player.PlayerQuitEvent
+import org.bukkit.event.player.PlayerRespawnEvent
 import org.bukkit.event.player.PlayerTeleportEvent
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.*
@@ -78,5 +81,46 @@ class PlayerAudienceTest {
         val replacement = player(location, reads, id)
         PlayerAudience.onJoin(PlayerJoinEvent(replacement, Component.empty()))
         assertSame(replacement, PlayerAudience.nearby("world", 0.0, 0.0, 0.0, 10.0).single())
+    }
+
+    @Test fun `loaded players can see screens without moving after login world change and respawn`() {
+        val location = Location(world("spawn", UUID.randomUUID()), 0.0, 64.0, 0.0)
+        val reads = AtomicInteger()
+        val viewer = player(location, reads)
+        PlayerAudience.onJoin(PlayerJoinEvent(viewer, Component.empty()))
+        assertFalse(PlayerAudience.canReceiveScreen(viewer))
+        PlayerAudience.levelReady(viewer.uniqueId, viewer)
+        assertTrue(PlayerAudience.canReceiveScreen(viewer))
+
+        PlayerAudience.onWorld(PlayerChangedWorldEvent(viewer, world("old", UUID.randomUUID())))
+        assertFalse(PlayerAudience.canReceiveScreen(viewer))
+        PlayerAudience.levelReady(viewer.uniqueId, viewer)
+        assertTrue(PlayerAudience.canReceiveScreen(viewer))
+
+        PlayerAudience.onRespawn(PlayerRespawnEvent(viewer, location, false, false, ImmutableSet.builder()))
+        assertFalse(PlayerAudience.canReceiveScreen(viewer))
+        PlayerAudience.levelReady(viewer.uniqueId, viewer)
+        assertTrue(PlayerAudience.canReceiveScreen(viewer))
+        assertEquals(2, reads.get(), "A network acknowledgement must not query a live location")
+    }
+
+    @Test fun `late acknowledgements and disconnects cannot replace the current viewer`() {
+        val location = Location(world("spawn", UUID.randomUUID()), 0.0, 64.0, 0.0)
+        val id = UUID.randomUUID()
+        val first = player(location, AtomicInteger(), id)
+        val next = player(location, AtomicInteger(), id)
+        PlayerAudience.onJoin(PlayerJoinEvent(first, Component.empty()))
+        PlayerAudience.onJoin(PlayerJoinEvent(next, Component.empty()))
+        PlayerAudience.levelReady(id, first)
+        assertFalse(PlayerAudience.canReceiveScreen(first))
+        assertFalse(PlayerAudience.canReceiveScreen(next))
+        PlayerAudience.levelReady(id, next)
+        PlayerAudience.onMove(PlayerMoveEvent(first, location, location.clone().apply { yaw = 90f }))
+        PlayerAudience.onQuit(PlayerQuitEvent(first, Component.empty(), PlayerQuitEvent.QuitReason.DISCONNECTED))
+        assertTrue(PlayerAudience.canReceiveScreen(next))
+        assertSame(next, PlayerAudience.viewer(id)?.player)
+        PlayerAudience.onQuit(PlayerQuitEvent(next, Component.empty(), PlayerQuitEvent.QuitReason.DISCONNECTED))
+        PlayerAudience.levelReady(id, next)
+        assertFalse(PlayerAudience.canReceiveScreen(next))
     }
 }
