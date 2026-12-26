@@ -67,7 +67,11 @@ final class H264VideoDecoder {
                 if (!VideoDimensions.valid(size.getWidth(), size.getHeight()) || size.getWidth() != encoded.width() || size.getHeight() != encoded.height())
                     throw new IllegalArgumentException("Dimensions mismatch");
                 int w = (size.getWidth() + 15) & ~15, h = (size.getHeight() + 15) & ~15;
-                buffer = Picture.create(w, h, ColorSpace.YUV420); rgb = Picture.create(w, h, ColorSpace.RGB);
+                // Only the copied pixel array leaves the decoder thread. IDRs often arrive every frame.
+                if (buffer == null || buffer.getWidth() != w || buffer.getHeight() != h) {
+                    buffer = Picture.create(w, h, ColorSpace.YUV420);
+                    rgb = Picture.create(w, h, ColorSpace.RGB);
+                }
                 stream = encoded.stream(); number = encoded.number() - 1;
             }
             if (decoder == null || stream != encoded.stream() || encoded.number() != number + 1) { decoder = null; return null; }
