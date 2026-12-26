@@ -1,31 +1,31 @@
 package su.plo.voice.discs.command.subcommand
 
+import ca.saboor.discs.command.subcommand.JellyfinCommand
 import ca.saboor.discs.dialog.PaperPlaybackDialog
-import ca.saboor.discs.jellyfin.JellyfinClient
-import ca.saboor.discs.jellyfin.JellyfinLibrary
 import ca.saboor.discs.utils.extend.cleanArtistName
 import ca.saboor.discs.utils.extend.cleanTrackName
 import ca.saboor.discs.utils.extend.containsArtist
 import ca.saboor.discs.utils.extend.suspendSyncFor
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.future.await
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.command.CommandSender
+import org.bukkit.entity.Player
 import org.koin.core.component.inject
 import su.plo.slib.api.chat.component.McTextComponent
 import su.plo.slib.api.chat.style.McTextClickEvent
 import su.plo.slib.api.chat.style.McTextHoverEvent
 import su.plo.slib.api.permission.PermissionDefault
+import su.plo.voice.api.server.player.VoiceServerPlayer
 import su.plo.voice.discs.api.PlayerSearchEvent
 import su.plo.voice.discs.command.SubCommand
 import su.plo.voice.discs.utils.extend.*
 
 class SearchCommand : SubCommand() {
 
-    private val jellyfinLibrary: JellyfinLibrary by inject()
+    private val jellyfin: JellyfinCommand by inject()
 
     override val name = "search"
 
@@ -38,11 +38,11 @@ class SearchCommand : SubCommand() {
         val player = source.asPlayer() ?: return listOf()
         val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
 
-        if (!player.hasPermission("pv.addon.discs.search") && !player.hasPermission("vc.addon.discs.search")) return listOf()
+        if (!checkCanExecute(player)) return listOf()
         if (arguments.size <= 1) return listOf()
         if (arguments.size == 2) {
             val prefix = arguments[1].lowercase()
-            return SEARCH_SOURCES.filter { it.startsWith(prefix) }
+            return SEARCH_SOURCES.filter { it.startsWith(prefix) && (it != "jellyfin" || jellyfin.checkCanExecute(player)) }
         }
 
         return if (voicePlayer != null && voiceServer != null) {
@@ -56,87 +56,74 @@ class SearchCommand : SubCommand() {
         }
     }
 
-    override fun execute(sender: CommandSender, arguments: Array<out String>) { scope.launch {
-
-        val player = sender.asPlayer() ?: return@launch
+    override fun execute(sender: CommandSender, arguments: Array<out String>) {
+        val player = sender.asPlayer() ?: return
         val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
 
-        if (!player.hasPermission("pv.addon.discs.search") && !player.hasPermission("vc.addon.discs.search")) {
+        if (!checkCanExecute(player)) {
             if (voicePlayer != null) {
                 voicePlayer.instance.sendTranslatable("pv.addon.discs.error.no_permission")
             } else {
                 player.sendMessage(Component.text("No permission", NamedTextColor.RED))
             }
-            return@launch
+            return
         }
 
         val target = parseSearchArgs(arguments)
         if (target == null) {
             player.sendMessage(Component.text("Usage: /disc search <youtube|soundcloud|jellyfin> <query>", NamedTextColor.RED))
-            return@launch
+            return
         }
 
-        if (voicePlayer != null) {
-            if (!suspendSyncFor(player, voiceServer, plugin) {
-                PlayerSearchEvent(voicePlayer, target.query).callEvent()
-            }) return@launch
+        if (voicePlayer != null && !PlayerSearchEvent(voicePlayer, target.query).callEvent()) return
+        if (target is SearchTarget.Jellyfin) {
+            // Browser actions check the session and grant playback only for the chosen item.
+            jellyfin.execute(player, arrayOf("jellyfin", "search", target.query))
+            return
         }
-
-        val entries = try {
-            when (target) {
-                is SearchTarget.Youtube -> {
-                    audioPlayerManager.getPlaylist(searchIdentifier(target)).await().tracks.map {
-                        SearchEntry(it.identifier, it.info.title, it.info.author)
-                    }
+        scope.launch {
+            val entries = try {
+                audioPlayerManager.getPlaylist(searchIdentifier(target)).await().tracks.take(6).map { track ->
+                    val identifier = if (target is SearchTarget.SoundCloud)
+                        track.info.uri?.takeIf { it.isNotBlank() } ?: track.identifier else track.identifier
+                    SearchEntry(identifier, track.info.title, track.info.author)
                 }
-                is SearchTarget.SoundCloud -> {
-                    audioPlayerManager.getPlaylist(searchIdentifier(target)).await().tracks.map {
-                        SearchEntry(it.info.uri?.takeIf { uri -> uri.isNotBlank() } ?: it.identifier, it.info.title, it.info.author)
-                    }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                debugLogger.log("Search failed", e)
+                val errorMsg = e.message ?: "Unexpected error"
+                suspendSyncFor(player, voiceServer, plugin) {
+                    if (!player.isOnline) return@suspendSyncFor
+                    if (voicePlayer != null) voicePlayer.instance.sendTranslatable("pv.addon.discs.error.search_fail", errorMsg)
+                    else player.sendMessage(Component.text("Failed to get search result: $errorMsg", NamedTextColor.RED))
                 }
-                is SearchTarget.Jellyfin -> {
-                    val connection = jellyfinLibrary.connection(player.uniqueId)
-                    if (connection == null) {
-                        player.sendMessage(Component.text("You are not connected to Jellyfin. Run /disc jellyfin connect first.", NamedTextColor.RED))
-                        return@launch
-                    }
-                    val page = withContext(Dispatchers.IO) {
-                        JellyfinClient().browse(connection.session, 0, search = target.query, limit = 6)
-                    }
-                    page.items.filterNot { it.isSeries }.map { media ->
-                        SearchEntry(jellyfinLibrary.grant(connection, media), media.title, media.artist)
-                    }
-                }
+                return@launch
             }
-        } catch (e: Exception) {
-            val errorMsg = e.message ?: "Unexpected error"
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.search_fail", errorMsg)
-            } else {
-                player.sendMessage(Component.text("Failed to get search result: $errorMsg", NamedTextColor.RED))
+            suspendSyncFor(player, voiceServer, plugin) {
+                if (player.isOnline && checkCanExecute(player)) showResults(player, voicePlayer, target, entries)
             }
-            debugLogger.log("Search failed", e)
-            return@launch
         }
+    }
 
+    private fun showResults(player: Player, voicePlayer: VoiceServerPlayer?, target: SearchTarget, entries: List<SearchEntry>) {
         if (entries.isEmpty()) {
             if (voicePlayer != null) {
                 voicePlayer.instance.sendTranslatable("pv.addon.discs.error.search_fail", "No results")
             } else {
                 player.sendMessage(Component.text("No results found", NamedTextColor.RED))
             }
-            return@launch
+            return
         }
 
         if (PaperPlaybackDialog.isAvailable()) {
-            val topEntries = entries.take(6)
             val body = listOf(
                 Component.text("Search: \"${target.query}\"", NamedTextColor.GOLD),
                 Component.text("Hold a blank disc in hand and click a track to burn:", NamedTextColor.GRAY)
             )
             val buttons = mutableListOf<Pair<String, String>>()
             val labels = mutableMapOf<String, Component>()
-            for (entry in topEntries) {
+            for (entry in entries) {
                 val command = "/disc burn ${entry.identifier}"
                 val cleanAuthor = entry.author.cleanArtistName()
                 val cleanTitle = entry.title.cleanTrackName()
@@ -149,7 +136,7 @@ class SearchCommand : SubCommand() {
 
             try {
                 PaperPlaybackDialog.show(player, body, buttons, labels, "Search: ${target.query.take(20)}", columns = 1, buttonWidth = 320)
-                return@launch
+                return
             } catch (_: Throwable) {
                 // Fall back to chat format below
             }
@@ -177,7 +164,7 @@ class SearchCommand : SubCommand() {
                 player.sendMessage(component)
             }
         }
-    }}
+    }
 
     override fun checkCanExecute(sender: CommandSender): Boolean =
         sender.hasPermission("pv.addon.discs.search") || sender.hasPermission("vc.addon.discs.search")

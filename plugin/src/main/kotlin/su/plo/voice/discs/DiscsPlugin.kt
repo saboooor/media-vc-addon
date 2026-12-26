@@ -218,6 +218,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
             single<GoatHornHelper> { goatHornHelper }
             single<GoatHornManager> { goatHornManager }
             single<JellyfinLibrary> { jellyfinLibrary }
+            single { JellyfinCommand(jellyfinLibrary) }
             single<JavaPlugin> { this@DiscsPlugin }
             factory<DebugLogger> { debugLogger }
             single<DiscHelper> { discHelper }
@@ -308,7 +309,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
             it.start()
         }
 
-        val jellyfinCommand = JellyfinCommand(jellyfinLibrary)
+        val jellyfinCommand = KOIN_INSTANCE.get<JellyfinCommand>()
         server.pluginManager.registerEvents(jellyfinCommand, this)
         val handler = CommandHandler()
             .addSubCommand(::BurnCommand)
