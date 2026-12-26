@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.AudioPlayer
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrack
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
 
 class PlaybackControlsTest {
     @Test fun `decoder failures do not wait for the frame transmission monitor`() {
@@ -28,7 +29,7 @@ class PlaybackControlsTest {
         }
     }
 
-    private class Decoder(val seekable: Boolean = true) {
+    internal class Decoder(val seekable: Boolean = true, val stream: Boolean = false) {
         var filterFactory: su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.filter.PcmFilterFactory? = null
         var paused = false
         var volume = 100
@@ -36,6 +37,7 @@ class PlaybackControlsTest {
         val track = proxy(AudioTrack::class.java) { name, args ->
             when (name) {
                 "isSeekable" -> seekable
+                "getInfo" -> AudioTrackInfo("Song", "Artist", 90_000L, "id", stream, null, null, null)
                 "getDuration" -> 90_000L
                 "getPosition" -> position
                 "setPosition" -> { position = args!![0] as Long; null }

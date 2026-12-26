@@ -1,5 +1,6 @@
 package ca.saboor.discs.command.subcommand
 
+import ca.saboor.discs.PlaybackMenus
 import ca.saboor.discs.utils.playlistContainer
 import ca.saboor.discs.jellyfin.JellyfinClient
 import ca.saboor.discs.utils.extend.suspendSyncFor
@@ -175,7 +176,7 @@ class ControlCommand(
                 buttons += "Restart playback" to (prefix + "restart")
                 buttons += "Stop playback" to (prefix + "stop")
 
-                if (controls.seekable) {
+                if (PlaybackMenus.canSeek(controls)) {
                     buttons += "Seek" to (prefix + "seek")
                 }
             }
@@ -257,7 +258,7 @@ class ControlCommand(
             buttons += "Back to playback" to (prefix + "refresh")
         }
         if (volumeMenu) {
-            val page = ca.saboor.discs.PlaybackMenus.volume(prefix, jukeboxes.volumeSetting(block), controls != null)
+            val page = PlaybackMenus.volume(prefix, jukeboxes.volumeSetting(block), controls != null)
             buttons.clear(); buttons.addAll(page.buttons)
             queueLabels.clear()
             body.clear(); body.addAll(page.body)
@@ -283,13 +284,13 @@ class ControlCommand(
             buttons += "Back to playback" to (prefix + "refresh")
         }
         if (effectsMenu) {
-            val page = ca.saboor.discs.PlaybackMenus.effects(prefix, jukeboxes.filterConfig(block))
+            val page = PlaybackMenus.effects(prefix, jukeboxes.filterConfig(block))
             buttons.clear(); buttons.addAll(page.buttons)
             queueLabels.clear()
             body.clear(); body.addAll(page.body)
         }
         if (eqMenu) {
-            val page = ca.saboor.discs.PlaybackMenus.equalizer(prefix, jukeboxes.filterConfig(block))
+            val page = PlaybackMenus.equalizer(prefix, jukeboxes.filterConfig(block))
             buttons.clear(); buttons.addAll(page.buttons)
             queueLabels.clear()
             body.clear(); body.addAll(page.body)
@@ -431,7 +432,7 @@ class ControlCommand(
             buttons += "Back to playback" to (prefix + "refresh")
         }
         if (seek) {
-            if (controls?.seekable != true) return show(player, block)
+            if (controls == null || !PlaybackMenus.canSeek(controls)) return show(player, block)
             buttons.clear()
             queueLabels.clear()
             body.clear()
@@ -439,13 +440,7 @@ class ControlCommand(
             if (controls.autoMixAnalysis) controls.autoMixStatus?.let { body += Component.text(it, NamedTextColor.AQUA) }
             body += PlaybackDialogView.progress(controls.position, controls.duration, controls.isStream)
             body += Component.text("Seek audio and linked video together.", NamedTextColor.GRAY)
-            val seekSteps = listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m")
-            for ((seconds, label) in seekSteps) {
-                buttons += "−$label" to (prefix + "seek_minus_$seconds")
-                buttons += "+$label" to (prefix + "seek_plus_$seconds")
-            }
-            buttons += "Refresh progress" to (prefix + "seek")
-            buttons += "Back to playback" to (prefix + "refresh")
+            buttons += PlaybackMenus.seekButtons(prefix, controls.duration)
         }
         if (visualization || visualizerSelection) {
             if (visualizer == null) return show(player, block)
@@ -594,13 +589,8 @@ class ControlCommand(
             show(player, session.block, visualization = true, selectedVisualizerId = id)
             return
         }
-        val seekSeconds = arguments[2].takeIf { it.startsWith("seek_minus_") || it.startsWith("seek_plus_") }
-            ?.substringAfterLast('_')?.toIntOrNull()
-        if (seekSeconds != null) {
-            val allowedSteps = setOf(15, 30, 60, 300)
-            if (controls == null || seekSeconds !in allowedSteps) return
-            val delta = seekSeconds * 1000L * if (arguments[2].startsWith("seek_minus_")) -1 else 1
-            controls.seekTo(controls.position + delta)
+        if (arguments[2].startsWith("seek_")) {
+            if (!PlaybackMenus.applySeek(controls, arguments[2])) return
             show(player, session.block, seek = true)
             return
         }
