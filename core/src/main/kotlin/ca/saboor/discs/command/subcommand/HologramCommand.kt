@@ -1,8 +1,10 @@
 package ca.saboor.discs.command.subcommand
 
+import ca.saboor.discs.command.subcommand.HologramRequest.Action
 import ca.saboor.discs.event.JukeboxProgressDisplay
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
+import org.bukkit.GameMode
 import org.bukkit.Material
 import org.bukkit.block.Block
 import org.bukkit.block.BlockFace
@@ -27,9 +29,7 @@ class HologramCommand(
     override val name = "hologram"
     override val permissions = listOf("control" to PermissionDefault.TRUE)
 
-    override fun checkCanExecute(sender: CommandSender): Boolean =
-        (sender.hasPermission("pv.addon.discs.control") || sender.hasPermission("vc.addon.discs.control")) &&
-            (sender.hasPermission("pv.addon.discs.play") || sender.hasPermission("vc.addon.discs.play"))
+    override fun checkCanExecute(sender: CommandSender) = controlCommand.checkCanExecute(sender)
 
     override fun execute(sender: CommandSender, arguments: Array<out String>) {
         val player = sender as? Player ?: run {
@@ -37,76 +37,52 @@ class HologramCommand(
             return
         }
         if (!checkCanExecute(player)) return
-        if (arguments.getOrNull(1).equals("done", ignoreCase = true)) {
+        val request = HologramRequest.parse(arguments) ?: run {
+            player.sendMessage(Component.text("Usage: /disc hologram [main|queue] [edit|done|gui|show|hide|status|reset]", NamedTextColor.RED))
+            player.sendMessage(Component.text("Position with move <up|down|north|south|east|west> [amount] or offset <x> <y> <z>.", NamedTextColor.RED))
+            return
+        }
+        if (request.action == Action.DONE) {
             editor.finishEditing(player)
             return
         }
+        if (player.gameMode == GameMode.SPECTATOR) return
         val display = progressDisplay ?: run {
             player.sendMessage(Component.text("Holograms are not available on this server version.", NamedTextColor.RED))
             return
         }
-
-        val targetJukebox = findTargetJukebox(player) ?: run {
-            player.sendMessage(Component.text("Look at a jukebox (or chest/shulker box above a jukebox) within 6 blocks.", NamedTextColor.RED))
+        val block = findTargetJukebox(player) ?: run {
+            player.sendMessage(Component.text("Look at a jukebox or its queue container within 6 blocks.", NamedTextColor.RED))
             return
         }
-
-        if (arguments.size <= 1 || arguments[1].equals("edit", ignoreCase = true)) {
-            editor.editHologram(player, targetJukebox)
-            return
-        }
-        if (arguments[1].equals("gui", ignoreCase = true)) {
-            controlCommand.showHologramDialog(player, targetJukebox)
-            return
-        }
-
-        when (arguments[1].lowercase()) {
-            "move" -> {
-                if (arguments.size < 3) {
-                    player.sendMessage(Component.text("Usage: /disc hologram move <up|down|north|south|east|west> [amount]", NamedTextColor.RED))
+        val queue = request.queue
+        when (request.action) {
+            Action.EDIT -> return editor.editHologram(player, block, queue)
+            Action.GUI -> return controlCommand.showHologramDialog(player, block)
+            Action.DONE -> return
+            Action.RESET -> display.resetOffset(block, queue)
+            Action.MOVE, Action.OFFSET -> {
+                val target = request.destination(display.getOffset(block, queue)) ?: run {
+                    player.sendMessage(Component.text("Keep each offset within ±${HologramRequest.LIMIT.toInt()} blocks.", NamedTextColor.RED))
                     return
                 }
-                val dir = arguments[2].lowercase()
-                val amount = arguments.getOrNull(3)?.toDoubleOrNull() ?: 0.25
-                val (dx, dy, dz) = when (dir) {
-                    "up" -> Triple(0.0, amount, 0.0)
-                    "down" -> Triple(0.0, -amount, 0.0)
-                    "north" -> Triple(0.0, 0.0, -amount)
-                    "south" -> Triple(0.0, 0.0, amount)
-                    "east" -> Triple(amount, 0.0, 0.0)
-                    "west" -> Triple(-amount, 0.0, 0.0)
-                    else -> {
-                        player.sendMessage(Component.text("Unknown direction '$dir'. Use up, down, north, south, east, west.", NamedTextColor.RED))
-                        return
-                    }
-                }
-                val newOffset = display.adjustOffset(targetJukebox, dx, dy, dz)
-                player.sendMessage(Component.text("Hologram moved. Current offset: X: ${newOffset.x}, Y: ${newOffset.y}, Z: ${newOffset.z}", NamedTextColor.GREEN))
+                display.setOffset(block, target.x, target.y, target.z, queue = queue)
             }
-            "offset" -> {
-                if (arguments.size < 5) {
-                    player.sendMessage(Component.text("Usage: /disc hologram offset <x> <y> <z>", NamedTextColor.RED))
-                    return
-                }
-                val x = arguments[2].toDoubleOrNull()
-                val y = arguments[3].toDoubleOrNull()
-                val z = arguments[4].toDoubleOrNull()
-                if (x == null || y == null || z == null) {
-                    player.sendMessage(Component.text("Invalid offset values. Usage: /disc hologram offset <x> <y> <z>", NamedTextColor.RED))
-                    return
-                }
-                display.setOffset(targetJukebox, x, y, z)
-                val newOffset = display.getOffset(targetJukebox)
-                player.sendMessage(Component.text("Hologram offset set to X: ${newOffset.x}, Y: ${newOffset.y}, Z: ${newOffset.z}", NamedTextColor.GREEN))
+            Action.SHOW, Action.HIDE -> {
+                val current = display.visibility(block)
+                val updated = request.visibility(current)
+                if (updated != current) display.setVisibility(block, updated)
             }
-            "reset" -> {
-                display.resetOffset(targetJukebox)
-                player.sendMessage(Component.text("Hologram position reset to default.", NamedTextColor.GREEN))
-            }
-            else -> {
-                player.sendMessage(Component.text("Usage: /disc hologram [edit|done|gui|move|offset|reset]", NamedTextColor.RED))
-            }
+            Action.STATUS -> Unit
         }
+        val name = if (queue) "Queue" else "Main"
+        val visibility = display.visibility(block)
+        val enabled = if (queue) visibility.queue else visibility.main
+        val offset = display.getOffset(block, queue)
+        player.sendMessage(Component.text(
+            "$name hologram · ${if (enabled) "enabled" else "hidden"} · offset (${offset.x}, ${offset.y}, ${offset.z})",
+            NamedTextColor.GREEN
+        ))
     }
 
     private fun findTargetJukebox(player: Player): Block? {
@@ -123,20 +99,12 @@ class HologramCommand(
             if (rightJukebox?.type == Material.JUKEBOX) return rightJukebox
         }
 
-        // Fallback: check if there's any active jukebox within 8 blocks of player
-        return jukeboxes.controlsByBlock.keys.firstOrNull {
+        // Keep the nearby shortcut only when it identifies a single jukebox.
+        return jukeboxes.controlsByBlock.keys.singleOrNull {
             it.world == player.world && it.location.distanceSquared(player.location) <= 64
         }
     }
 
-    override fun suggest(sender: CommandSender, arguments: Array<out String>): List<String> {
-        return when (arguments.size) {
-            2 -> listOf("edit", "done", "gui", "move", "offset", "reset").filter { it.startsWith(arguments[1], ignoreCase = true) }
-            3 -> if (arguments[1].equals("move", ignoreCase = true)) {
-                listOf("up", "down", "north", "south", "east", "west").filter { it.startsWith(arguments[2], ignoreCase = true) }
-            } else emptyList()
-            else -> emptyList()
-        }
-    }
+    override fun suggest(sender: CommandSender, arguments: Array<out String>): List<String> =
+        if (checkCanExecute(sender)) HologramRequest.suggestions(arguments) else emptyList()
 }
-

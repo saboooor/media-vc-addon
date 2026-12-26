@@ -94,7 +94,7 @@ Optional full-color Fabric client: see [`screen-companion`](../screen-companion/
 
 `/disc effect [preset|toggle|clear|gui]` – Configure audio filters and DSP effects on a jukebox. Look at a jukebox within 8 blocks and run `/disc effect gui` (or click "Audio effects" in the jukebox controls) to open the interactive effects menu. Supports equalizer presets (`bass`, `boost`, `maxed`, `party`, `pop`, `radio`, `soft`, `treb`, `flat`) and real-time DSP effects: 8D audio (`8d`), `echo`, `underwater`, `tremolo`, `vibrato`, `nightcore` (1.25x speed/pitch), and `vaporwave` (0.8x speed/pitch). Run `/disc effect clear` to reset all effects back to flat.
 
-`/disc hologram [edit|done|gui|move|offset|reset]` – Hold a stick and look at a jukebox, then run `/disc hologram` to position its playback hologram directly in the world. `/disc hologram gui` opens the hologram settings, with a Move in world action and position reset. Directional `move`, exact `offset <x> <y> <z>`, and `reset` remain available.
+`/disc hologram [main|queue] [edit|done|gui|move|offset|reset|show|hide|status]` – Hold a stick and look at a jukebox, then run `/disc hologram` to position its playback hologram directly in the world. `/disc hologram gui` opens the hologram settings, with a Move in world action and position reset. Directional `move`, exact `offset <x> <y> <z>`, and `reset` remain available.
 
 `/disc oauth [force|status]` – Authorize the built-in YouTube source via Google device OAuth2, which may help with "Sign in to confirm you're not a bot" or "This video requires login" errors. Check server console for the pairing code, visit https://www.google.com/device with a burner account, and authorize. Use `/disc oauth force` to re-authorize and refresh the stored token.
 
@@ -342,6 +342,13 @@ apple_music_developer_token = ""
 Alternatively set `SPOTIFY_ACCESS_TOKEN` and/or `APPLE_MUSIC_DEVELOPER_TOKEN` in the server environment before starting it; nonempty environment values take precedence. Keep credentials server-side. The optional Spotify API mode requires a **user OAuth access token**, with playlist read permissions for the selected playlist; client-credentials tokens do not grant user playlist access. API app mode and playlist ownership/access restrictions still apply. Access tokens expire: replace the value and reload when necessary; automatic OAuth login and refresh are not included. See [Spotify authorization](https://developer.spotify.com/documentation/web-api/tutorials/code-flow) and [playlist item access](https://developer.spotify.com/documentation/web-api/reference/get-playlists-items). The optional Apple Music API mode requires a developer JWT from a MusicKit-enabled developer account; use a country-specific public catalog playlist link such as `https://music.apple.com/ca/playlist/name/pl.ID`. Private library playlists are not supported. See [Apple Music developer tokens](https://developer.apple.com/documentation/applemusicapi/generating-developer-tokens). Expired tokens, inaccessible playlists, and API rate limits produce a setup/access error instead of silently importing an incomplete page.
 
 ### Manage holograms
+
+Use `/disc hologram queue status` to check the queue display's visibility and offset. Replace `queue` with `main` or omit it for the playback display. Look at the jukebox or its queue container when several are nearby.
+
+- `/disc hologram queue hide` and `/disc hologram queue show` leave the playback display unchanged.
+- `/disc hologram queue edit` starts the stick editor. Finish with `/disc hologram done`.
+- `/disc hologram queue move up 0.5` moves the queue display half a block. Omitting the amount moves it a quarter block.
+- `/disc hologram queue offset 0 1 -0.5` sets an exact offset. Each axis stays within 24 blocks of the default position, as in the stick editor. Use `/disc hologram queue reset` to restore the position without changing visibility.
 
 Open jukebox controls → **Manage holograms** to toggle the main playback hologram and queue hologram independently. The queue display sits above the playback display and shows up to five tracks in chest order, marking the current song and counting remaining entries. Shuffle may play tracks in a different order. Queue displays appear only while a chest queue is playing. Use **Move main hologram** or **Move queue hologram** to position them independently. Each also has its own reset button. Visibility choices are saved per jukebox across restarts and carried with saved jukebox items.
 
