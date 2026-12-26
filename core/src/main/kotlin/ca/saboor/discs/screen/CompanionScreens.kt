@@ -11,7 +11,6 @@ import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
 import org.bukkit.event.player.PlayerChangedWorldEvent
 import org.bukkit.event.player.PlayerQuitEvent
-import org.bukkit.event.player.PlayerRespawnEvent
 import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.plugin.messaging.PluginMessageListener
 
@@ -154,8 +153,8 @@ object CompanionScreens : Listener, PluginMessageListener {
         }
     }
 
+    // Same-world respawns keep the client level. Retain membership so leaving range still sends CLEAR.
     @EventHandler fun onWorld(event: PlayerChangedWorldEvent) = subscribers.forget(event.player.uniqueId)
-    @EventHandler fun onRespawn(event: PlayerRespawnEvent) = subscribers.forget(event.player.uniqueId)
     @EventHandler fun onQuit(event: PlayerQuitEvent) {
         clients.remove(event.player.uniqueId)
         subscribers.forget(event.player.uniqueId)
