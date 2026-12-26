@@ -118,6 +118,8 @@ buildNumber.properties
 run*/
 build
 .gradle
+.kotlin/
+/pv-addon-groups/
 /*.jar
 
 # JVM heap dumps
