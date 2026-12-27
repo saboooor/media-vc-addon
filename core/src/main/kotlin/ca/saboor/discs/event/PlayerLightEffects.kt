@@ -124,6 +124,7 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
         val viewer = viewers[viewerId] ?: return
         val snapshot = masks
         val visibleBlocks = if (viewer.enabled) frame.blocks else snapshot.blocks
+        if (visibleBlocks.isEmpty()) return
         fun state(x: Int, y: Int, z: Int): WrappedBlockState? = visibleBlocks[JukeboxBassLamps.Position(viewer.world, x, y, z)]?.let { WrappedBlockState.getByString(it) }
         when (event.packetType) {
             PacketType.Play.Server.BLOCK_CHANGE -> {
@@ -138,11 +139,8 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
             PacketType.Play.Server.CHUNK_DATA -> {
                 val packet = WrapperPlayServerChunkData(event)
                 val column = packet.column
-                val entries = if (viewer.enabled) visibleBlocks.entries.filter {
-                    it.key.world == viewer.world && (it.key.x shr 4) == column.x && (it.key.z shr 4) == column.z
-                } else snapshot.chunk(viewer.world, column.x, column.z)
-                for ((pos, data) in entries) {
-                    val section = column.chunks.getOrNull((pos.y shr 4) - viewer.minSection) ?: continue
+                snapshot.forEachVisibleBlock(viewer.world, column.x, column.z, visibleBlocks) { pos, data ->
+                    val section = column.chunks.getOrNull((pos.y shr 4) - viewer.minSection) ?: return@forEachVisibleBlock
                     section.set(pos.x and 15, pos.y and 15, pos.z and 15, WrappedBlockState.getByString(data))
                     event.markForReEncode(true)
                 }
@@ -172,5 +170,17 @@ internal class LightEffectMaskSnapshot(links: Collection<JukeboxBassLamps.Link>)
         for (chunk in chunks.keys) for (dx in -1..1) for (dz in -1..1) add(chunk.copy(x = chunk.x + dx, z = chunk.z + dz))
     }
     fun chunk(world: String, x: Int, z: Int) = chunks[Chunk(world, x, z)].orEmpty()
+    // Published frames are a subset of the linked lights. Reuse the mask's chunk index
+    // for both visibility modes without rebuilding an index on every animation tick.
+    inline fun forEachVisibleBlock(
+        world: String, x: Int, z: Int, visible: Map<JukeboxBassLamps.Position, String>,
+        apply: (JukeboxBassLamps.Position, String) -> Unit
+    ) {
+        for ((position, original) in chunk(world, x, z)) {
+            val state = if (visible === blocks) original else visible[position] ?: continue
+            apply(position, state)
+        }
+    }
+
     fun freezesLighting(world: String, x: Int, z: Int) = Chunk(world, x, z) in frozenChunks
 }
