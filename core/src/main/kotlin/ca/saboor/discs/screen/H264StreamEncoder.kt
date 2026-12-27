@@ -1,28 +1,42 @@
 package ca.saboor.discs.screen
 
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
+private const val PIPE_BUFFER_BYTES = 16 * 1024
+
 /** Splits Annex B access units at AUD boundaries, independent of pipe read boundaries. */
 internal class H264AccessUnits(private val emit: (ByteArray, Boolean) -> Unit) {
-    private val bytes = ByteArrayOutputStream()
+    private companion object {
+        const val MAX_FRAME_BYTES = 4 * 1024 * 1024
+        val START_CODE = byteArrayOf(0, 0, 0, 1)
+        // Recognizing the next AUD needs the start code and one NAL header byte.
+        val MAX_BUFFER_BYTES = MAX_FRAME_BYTES + START_CODE.size + 1
+    }
+
+    // Only the pipe reader writes this buffer. Each consumer gets its own completed picture.
+    private var bytes = ByteArray(PIPE_BUFFER_BYTES)
+    private var size = 0
     private var zeros = 0
     private var header = false
     private var prefix = 0
     private var idr = false
+
     fun accept(value: Int) {
         val b = value and 255
-        bytes.write(b)
-        require(bytes.size() <= 4 * 1024 * 1024 + 5) { "Oversized H.264 access unit" }
+        if (size == bytes.size) {
+            require(size < MAX_BUFFER_BYTES) { "Oversized H.264 access unit" }
+            bytes = bytes.copyOf(if (size >= MAX_FRAME_BYTES / 2) MAX_BUFFER_BYTES else size * 2)
+        }
+        bytes[size++] = b.toByte()
         if (header) {
             if (b and 31 == 9) {
-                val complete = bytes.toByteArray()
-                val end = complete.size - prefix - 1
-                if (end > 0) emit(complete.copyOf(end), idr)
-                bytes.reset(); bytes.write(byteArrayOf(0, 0, 0, 1, b.toByte()))
+                emitPicture(size - prefix - 1)
+                START_CODE.copyInto(bytes)
+                size = START_CODE.size
+                bytes[size++] = b.toByte()
                 idr = false
             } else if (b and 31 == 5) idr = true
             header = false
@@ -30,7 +44,20 @@ internal class H264AccessUnits(private val emit: (ByteArray, Boolean) -> Unit) {
         if (b == 1 && zeros >= 2) { header = true; prefix = if (zeros >= 3) 4 else 3 }
         zeros = if (b == 0) zeros + 1 else 0
     }
-    fun finish() { if (bytes.size() > 0) emit(bytes.toByteArray(), idr); bytes.reset() }
+
+    private fun emitPicture(length: Int) {
+        if (length == 0) return
+        require(length <= MAX_FRAME_BYTES) { "Oversized H.264 access unit" }
+        emit(bytes.copyOf(length), idr)
+    }
+
+    fun finish() {
+        emitPicture(size)
+        size = 0
+        zeros = 0
+        header = false
+        idr = false
+    }
 }
 
 /** Native low-latency encoder with three reusable input buffers and one pending raw frame. */
@@ -81,7 +108,7 @@ internal class H264StreamEncoder(
             }
             try {
                 process.inputStream.use { input ->
-                    val buffer = ByteArray(16384)
+                    val buffer = ByteArray(PIPE_BUFFER_BYTES)
                     while (!closed) {
                         val count = input.read(buffer)
                         if (count < 0) break
