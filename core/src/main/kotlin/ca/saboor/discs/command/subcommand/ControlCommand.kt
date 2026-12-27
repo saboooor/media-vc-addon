@@ -1,7 +1,6 @@
 package ca.saboor.discs.command.subcommand
 
 import ca.saboor.discs.PlaybackMenus
-import ca.saboor.discs.utils.playlistContainer
 import ca.saboor.discs.jellyfin.JellyfinClient
 import ca.saboor.discs.utils.extend.suspendSyncFor
 import kotlinx.coroutines.CancellationException
@@ -116,6 +115,7 @@ class ControlCommand(
             event.setUseInteractedBlock(Event.Result.DENY)
             return
         }
+        if (!event.player.isSneaking && playlists.container(block) != null) return
         // Leave either hand's discs to vanilla and the custom disc insertion listener.
         // Check the offhand before handling the main-hand event so it can still insert a disc.
         if (discHelper.isRecord(event.player.inventory.itemInMainHand) ||
@@ -144,7 +144,7 @@ class ControlCommand(
         val prefix = "/disc control ${session.token} "
         val buttons = mutableListOf<Pair<String, String>>()
         val queueLabels = mutableMapOf<String, Component>()
-        val modes = playlists.playbackModes(block)
+        val modes = playlists.displayedModes(block)
         val autoplay = jukeboxes.isAutoplayEnabled(block)
         val stereoLabel = when (jukeboxes.stereoMode(block)) {
             3 -> "Note block L / Note block R"
@@ -161,10 +161,10 @@ class ControlCommand(
                 buttons += (if (controls.paused) "Resume" else "Pause") to (prefix + "pause")
                 buttons += "Skip" to (prefix + "skip")
             }
-            val chest = block.getRelative(org.bukkit.block.BlockFace.UP).state.playlistContainer()
+            val chest = playlists.container(block)
             if (controls == null && !playlists.isQueued(block) && chest != null)
                 buttons += "Play container" to (prefix + "playchest")
-            if (controls == null && record.hasIdentifier())
+            if (controls == null && chest == null && record.hasIdentifier())
                 buttons += "Play disc" to (prefix + "play")
             buttons += "Queue" to (prefix + "queue_menu")
             buttons += "Volume" to (prefix + "volume_menu")
@@ -183,7 +183,8 @@ class ControlCommand(
             }
             if (controls == null) {
                 buttons += "Refresh" to (prefix + "refresh")
-                if (playlists.isQueued(block) || jukeboxes.isPlaying(block)) {
+                if (playlists.isQueued(block)) buttons += "Skip" to (prefix + "skip")
+                if (jukeboxes.isPlaying(block)) {
                     buttons += "Stop playback" to (prefix + "stop")
                 }
             }
@@ -616,11 +617,11 @@ class ControlCommand(
             "queue_menu" -> { show(player, session.block, queueMenu = true); return }
             "volume_menu" -> { show(player, session.block, volumeMenu = true); return }
             "playchest" -> {
-                val chest = session.block.getRelative(org.bukkit.block.BlockFace.UP).state.playlistContainer() ?: return
+                val chest = playlists.container(session.block) ?: return
                 playlists.startChestQueue(session.block, chest, player)
                 return
             }
-            "play" -> { if (controls == null) jukeboxes.playStoredDisc(session.block, player); return }
+            "play" -> { if (controls == null && playlists.container(session.block) == null) jukeboxes.playStoredDisc(session.block, player); return }
             "restart" -> {
                 val queued = playlists.isQueued(session.block)
                 val accepted = if (queued) playlists.restartTrack(session.block)
@@ -631,10 +632,8 @@ class ControlCommand(
             }
             "pause" -> controls?.togglePause()
             "skip" -> {
-                if (controls != null) {
-                    if (playlists.isQueued(session.block)) playlists.skipTrack(session.block)
-                    else if (!jukeboxes.skipAutoplayTrack(session.block)) jukeboxes.stopPlayback(session.block)
-                }
+                if (playlists.isQueued(session.block)) playlists.skipTrack(session.block)
+                else if (controls != null && !jukeboxes.skipAutoplayTrack(session.block)) jukeboxes.stopPlayback(session.block)
                 return
             }
             "lamp_theatre", "lamp_link", "lamp_link_bass", "lamp_link_mid", "lamp_link_highs",
@@ -744,9 +743,11 @@ class ControlCommand(
             "quieter" -> controls?.changeVolume(-10)
             "louder" -> controls?.changeVolume(10)
             "stop", "eject" -> {
-                playlists.stopQueue(session.block)
-                jukeboxes.stopPlayback(session.block)
-                if (arguments[2] == "eject") session.block.asJukebox()?.eject()
+                if (arguments[2] == "eject") playlists.eject(session.block)
+                else {
+                    playlists.stopQueue(session.block)
+                    jukeboxes.stopPlayback(session.block)
+                }
                 return
             }
             "audio_menu", "crossfade" -> { show(player, session.block, crossfade = true); return }

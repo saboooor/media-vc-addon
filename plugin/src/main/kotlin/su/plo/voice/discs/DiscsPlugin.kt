@@ -87,6 +87,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var sourceLine: ServerSourceLine
     private var svcPlugin: VoiceChatOutput? = null
+    private var jukeboxPacketListener: com.github.retrooper.packetevents.event.PacketListenerCommon? = null
     private var screenManager: ScreenManager? = null
     private var screenMapPacketListener: com.github.retrooper.packetevents.event.PacketListenerCommon? = null
 
@@ -150,7 +151,9 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private val discHelper: DiscHelper by lazy {
         val mcVersion = Bukkit.getServer().getMinecraftVersionInt()
 
-        if (mcVersion >= 260300) {
+        if (mcVersion >= 260400) {
+            su.plo.voice.discs.v26_4.DiscHelperImpl()
+        } else if (mcVersion >= 260300) {
             su.plo.voice.discs.v26_3.DiscHelperImpl()
         } else if (mcVersion >= 12105) {
             su.plo.voice.discs.v1_21_5.DiscHelperImpl()
@@ -166,7 +169,9 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private val goatHornHelper: GoatHornHelper by lazy {
         val mcVersion = Bukkit.getServer().getMinecraftVersionInt()
 
-        if (mcVersion >= 260300) {
+        if (mcVersion >= 260400) {
+            su.plo.voice.discs.v26_4.GoatHornHelperImpl()
+        } else if (mcVersion >= 260300) {
             su.plo.voice.discs.v26_3.GoatHornHelperImpl()
         } else if (mcVersion >= 12105) {
             su.plo.voice.discs.v1_21_5.GoatHornHelperImpl()
@@ -286,7 +291,9 @@ class DiscsPlugin : JavaPlugin(), Listener {
         }))
         server.pluginManager.registerEvents(ScreenEventListener(), this)
 
-        val playlistCommand = PlaylistCommand(jukeboxEventListener)
+        val nativePlaylist = if (jukeboxHelper.supportsPlaylists)
+            su.plo.voice.discs.v26_4.NativePlaylistImpl(jukeboxHelper) else null
+        val playlistCommand = PlaylistCommand(jukeboxEventListener, nativePlaylist)
         progressDisplayInstance.queueView = playlistCommand::queueView
         val visualizerCommand = VisualizerCommand(visualizerInstance).also {
             visualizerEditor = it
@@ -300,7 +307,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
         server.pluginManager.registerEvents(playlistCommand, this)
         server.pluginManager.registerEvents(jukeboxEventListener, this)
         if (jukeboxHelper.supportsPlaylists) {
-            server.pluginManager.registerEvents(jukeboxEventListener.PlaylistEventListener(), this)
+            server.pluginManager.registerEvents(jukeboxEventListener.PlaylistEventListener(playlistCommand), this)
         }
         jukeboxSettings = JukeboxSettingsListener(jukeboxEventListener, playlistCommand, visualizerInstance,
             progressDisplayInstance, bassLampsInstance, screenManagerInstance).also {
@@ -379,8 +386,8 @@ class DiscsPlugin : JavaPlugin(), Listener {
             ca.saboor.discs.screen.ScreenMapPacketListener(screenManagerInstance),
             PacketListenerPriority.NORMAL
         )
-        PacketEvents.getAPI().eventManager.registerListener(
-            CancelJukeboxPlayEvent(jukeboxEventListener),
+        jukeboxPacketListener = PacketEvents.getAPI().eventManager.registerListener(
+            CancelJukeboxPlayEvent(),
             PacketListenerPriority.NORMAL
         )
 
@@ -399,6 +406,8 @@ class DiscsPlugin : JavaPlugin(), Listener {
         handheldJukeboxes?.shutdown()
         screenMapPacketListener?.let { PacketEvents.getAPI().eventManager.unregisterListener(it) }
         screenMapPacketListener = null
+        jukeboxPacketListener?.let { PacketEvents.getAPI().eventManager.unregisterListener(it) }
+        jukeboxPacketListener = null
         visualizerEditor?.shutdown()
         jukeboxSettings?.shutdown()
         bassLamps?.shutdown()
