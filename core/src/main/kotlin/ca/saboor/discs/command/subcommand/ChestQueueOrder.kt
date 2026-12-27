@@ -14,10 +14,17 @@ class ChestQueueOrder {
             if (it < size) it else if (loop) 0 else null
         }
         if (current >= 0) visited.add(current)
-        val remaining = (0 until size).filter { it !in visited }
-        val wrap = remaining.isEmpty() && loop
-        val candidates = if (wrap) (0 until size).filter { size == 1 || it != current } else remaining
-        reserved?.takeIf { it.wrapped == wrap && it.index in candidates }?.let { return it.index }
+        val wrap = visited.size >= size
+        if (wrap && !loop) {
+            reserved = null
+            return null
+        }
+        fun eligible(index: Int) = if (wrap) size == 1 || index != current else index !in visited
+        reserved?.takeIf { it.wrapped == wrap && it.index in 0 until size && eligible(it.index) }
+            ?.let { return it.index }
+
+        // Only choose once per transition. Repeated previews reuse the reservation.
+        val candidates = (0 until size).filter(::eligible)
         return candidates.randomOrNull().also { reserved = it?.let { Choice(it, wrap) } }
     }
     fun next(size: Int, current: Int, loop: Boolean, shuffle: Boolean, removedNext: Int = 0): Int? {

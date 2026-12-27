@@ -41,6 +41,19 @@ class PlaybackControlsTest {
         assertEquals(0L, controls.duration)
     }
 
+    @Test fun `cuts and crossfades both preserve pause without inheriting the old position`() {
+        val controls = PlaybackControls(initialVolume = 70, initialPositionMs = 12_000)
+        controls.togglePause()
+        val cut = controls.nextTrack()
+        val fade = controls.nextTrack(gain = 0.0, cueMs = 2500)
+        assertTrue(cut.paused)
+        assertTrue(fade.paused)
+        assertEquals(70, cut.volume)
+        assertEquals(0L, cut.initialPositionMs)
+        assertEquals(2500L, fade.initialPositionMs)
+        assertEquals(0.0, fade.currentGain)
+    }
+
     @Test fun `decoder failures do not wait for the frame transmission monitor`() {
         val controls = PlaybackControls()
         val decoder = java.util.concurrent.Executors.newSingleThreadExecutor { task ->

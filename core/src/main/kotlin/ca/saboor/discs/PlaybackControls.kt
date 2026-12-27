@@ -262,7 +262,11 @@ class PlaybackControls(
         transitionPartner?.applyVolume(volume)
     }
 
-    /** Fresh decoder state at the last transmitted position; saved user settings survive. */
+    @Synchronized internal fun nextTrack(gain: Double = 1.0, cueMs: Long = 0L): PlaybackControls =
+        PlaybackControls(initialVolume = volume, initialGain = gain, initialPositionMs = cueMs,
+            initialFilterConfig = filterConfig).also { if (paused) it.togglePause() }
+
+    /** Restart at the last transmitted position with the current user settings. */
     @Synchronized fun copyForRestart(): PlaybackControls {
         val resumePosition = if (players.isEmpty() || seekable) position else 0L
         return PlaybackControls(initialVolume = volume, initialPositionMs = resumePosition,

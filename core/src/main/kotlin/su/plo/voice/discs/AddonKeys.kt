@@ -3,6 +3,7 @@ package su.plo.voice.discs
 import org.bukkit.NamespacedKey
 
 data object AddonKeys {
+    val playlistPosition = createKeyOrThrow("vc-addon-discs:playlist_position")
     val jukeboxSettingsKey: NamespacedKey = createKeyOrThrow("vc-addon-discs:jukebox_settings")
     // PersistentDataType.STRING
     val identifierKey: NamespacedKey = createKeyOrThrow("vc-addon-discs:identifier")
