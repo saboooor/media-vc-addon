@@ -1,7 +1,6 @@
 package ca.saboor.discs.screen
 
-import java.util.Collections
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -19,48 +18,59 @@ class H264StreamEncoderTest {
         assertArrayEquals(first, result[0].first); assertTrue(result[0].second)
         assertArrayEquals(second, result[1].first); assertFalse(result[1].second)
     }
+
     @Test fun `native encoder emits bounded dependent frames and stops accepting input on close`() {
-        val available = runCatching { ProcessBuilder("ffmpeg", "-hide_banner", "-encoders").redirectErrorStream(true).start().let {
-            val text = it.inputStream.bufferedReader().readText(); it.waitFor() == 0 && text.contains("libx264")
-        } }.getOrDefault(false)
-        assumeTrue(available, "FFmpeg libx264 required")
-        val frames = Collections.synchronizedList(mutableListOf<Pair<ByteArray, Boolean>>())
-        val enough = CountDownLatch(8)
-        val encoder = H264StreamEncoder("ffmpeg", 128, 72, 10, 1000) { _, _, data, key -> frames += data to key; enough.countDown() }
-        try {
-            repeat(20) { n ->
-                val raw = ByteArray(128 * 72 * 3) { 40 }
-                for (y in 10..30) for (x in n..n + 20) raw[(y * 128 + x) * 3] = 200.toByte()
-                assertTrue(encoder.submit(raw)); Thread.sleep(40)
-            }
-            assertTrue(enough.await(3, TimeUnit.SECONDS))
-            assertFalse(encoder.failed)
-            assertTrue(frames.first().second)
-            assertTrue(frames.any { !it.second })
-            assertTrue(frames.all { it.first.size <= 4 * 1024 * 1024 })
-            val keySize = frames.first().first.size
-            assertTrue(frames.filterNot { it.second }.map { it.first.size }.average() < keySize)
-        } finally { encoder.close() }
-        assertFalse(encoder.submit(ByteArray(128 * 72 * 3)))
-    }
-    @Test fun `independent screen frames recover immediately after client queue drops`() {
-        assumeTrue(runCatching { ProcessBuilder("ffmpeg", "-version")
-            .redirectOutput(ProcessBuilder.Redirect.DISCARD).redirectError(ProcessBuilder.Redirect.DISCARD)
-            .start().waitFor() == 0 }.getOrDefault(false))
-        val frames = Collections.synchronizedList(mutableListOf<Boolean>())
-        val ready = CountDownLatch(8)
-        val encoder = H264StreamEncoder("ffmpeg", 128, 72, 30, 1000, keyframeInterval = 1) { _, _, _, key ->
-            frames += key
-            ready.countDown()
+        val frames = encodeFrames(fps = 10) { index ->
+            val raw = ByteArray(128 * 72 * 3) { 40 }
+            val left = index % 20
+            for (y in 10..30) for (x in left..left + 20) raw[(y * 128 + x) * 3] = 200.toByte()
+            raw
         }
-        try {
-            repeat(20) { n ->
-                assertTrue(encoder.submit(ByteArray(128 * 72 * 3) { (it + n).toByte() }))
-                Thread.sleep(40)
-            }
-            assertTrue(ready.await(3, TimeUnit.SECONDS))
-            assertTrue(frames.all { it }, "Every screen frame must be independently decodable after a gap")
-        } finally { encoder.close() }
+        assertTrue(frames.first().second)
+        assertTrue(frames.any { !it.second })
+        assertTrue(frames.all { it.first.size <= 4 * 1024 * 1024 })
+        val keySize = frames.first().first.size
+        assertTrue(frames.filterNot { it.second }.map { it.first.size }.average() < keySize)
     }
 
+    @Test fun `independent screen frames recover immediately after client queue drops`() {
+        val frames = encodeFrames(fps = 30, keyframeInterval = 1) { index ->
+            ByteArray(128 * 72 * 3) { (it + index).toByte() }
+        }
+        assertTrue(frames.all { it.second }, "Every screen frame must be independently decodable after a gap")
+    }
+
+    private fun encodeFrames(
+        fps: Int,
+        keyframeInterval: Int = fps,
+        input: (Int) -> ByteArray
+    ): List<Pair<ByteArray, Boolean>> {
+        val available = runCatching {
+            val process = ProcessBuilder("ffmpeg", "-hide_banner", "-encoders").redirectErrorStream(true).start()
+            val text = process.inputStream.bufferedReader().use { it.readText() }
+            process.waitFor() == 0 && text.contains("libx264")
+        }.getOrDefault(false)
+        assumeTrue(available, "FFmpeg libx264 required")
+
+        val output = LinkedBlockingQueue<Pair<ByteArray, Boolean>>()
+        val frames = mutableListOf<Pair<ByteArray, Boolean>>()
+        val encoder = H264StreamEncoder("ffmpeg", 128, 72, fps, 1000, keyframeInterval) { _, _, data, key ->
+            output.add(data to key)
+        }
+        try {
+            // Startup can coalesce pending raw frames. Keep feeding until eight pictures actually arrive.
+            val started = System.nanoTime()
+            var index = 0
+            while (frames.size < 8 && System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5)) {
+                assertTrue(encoder.submit(input(index++)), "Encoder stopped after ${frames.size} pictures")
+                output.poll(1000L / fps, TimeUnit.MILLISECONDS)?.let(frames::add)
+            }
+            assertEquals(8, frames.size, "Timed out waiting for encoded pictures")
+            assertFalse(encoder.failed)
+        } finally {
+            encoder.close()
+        }
+        assertFalse(encoder.submit(ByteArray(128 * 72 * 3)))
+        return frames
+    }
 }
