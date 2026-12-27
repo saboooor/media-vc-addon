@@ -152,6 +152,7 @@ class VideoPlayer(
     private val companionRecipients = FrameRecipients<Player> { viewer ->
         companionAnchor != null && CompanionScreens.subscribed(companionAnchor, viewer)
     }
+    private fun canSendRgb(player: Player) = companionAnchor != null && CompanionScreens.available(companionAnchor, player)
     private val promptedCompanionPlayers = ConcurrentHashMap.newKeySet<UUID>()
     private var audienceChecked = Long.MIN_VALUE
     private var cachedAudience: List<Player> = emptyList()
@@ -253,7 +254,7 @@ class VideoPlayer(
 
         // Decode at the companion target only when a negotiated companion client is viewing;
         // otherwise decode at the capped map target to avoid unnecessary scaling and tone-mapping work.
-        val usingHighResolution = companionRgb && getNearbyPlayers().any(CompanionScreens::capable)
+        val usingHighResolution = companionRgb && getNearbyPlayers().any(::canSendRgb)
         val activeVideoSize = if (usingHighResolution) videoSize else mapVideoSize
 
         val effectiveStartMs = maxOf(startPositionMs, playbackPositionMs?.invoke() ?: 0L)
@@ -493,7 +494,7 @@ class VideoPlayer(
                         promptForCompanion(nearbyPlayers)
                         if (!usingHighResolution && companionRgb &&
                             (videoSize.width != totalWidth || videoSize.height != totalHeight) &&
-                            nearbyPlayers.any(CompanionScreens::capable)) {
+                            nearbyPlayers.any(::canSendRgb)) {
                             restartPlayback(videoMs)
                             return
                         }
@@ -718,9 +719,13 @@ class VideoPlayer(
         }
         var rgbDelivered = false
 
-        if (companionRgb && players.any(CompanionScreens::capable)) {
+        val capable = if (companionRgb) players.filter(::canSendRgb) else emptyList()
+        if (capable.isEmpty()) {
+            // An idle encoder would report a stall when a slot becomes available again.
+            closeH264()
+            companionRecipients.clear()
+        } else {
             try {
-                val capable = players.filter(CompanionScreens::capable)
                 if (companionCodec.equals("h264", true) && !isCurrentlyImage && !h264Failed) {
                     var encoder = h264Encoder
                     if (encoder == null || encoder.width != width || encoder.height != height || encoder.fps != fps) {
@@ -756,7 +761,10 @@ class VideoPlayer(
             }
         }
 
-        val mapPlayers = if (rgbDelivered) players.filterNot(CompanionScreens::capable) else players
+        // An asynchronous encoder can lose the last slot to another screen before its first frame.
+        val mapPlayers = if (rgbDelivered && companionAnchor != null) {
+            players.filterNot { CompanionScreens.subscribed(companionAnchor, it) }
+        } else players
         if (mapPlayers.isEmpty()) {
             previousViewers = emptyMap()
             return
@@ -896,7 +904,7 @@ class VideoPlayer(
     @Synchronized
     private fun sendH264(encoder: H264StreamEncoder, number: Int, data: ByteArray, keyframe: Boolean) {
         if (stopped.get() || h264Encoder !== encoder || !isPlaying || isPaused) return
-        val viewers = getNearbyPlayers().filter(CompanionScreens::capable)
+        val viewers = getNearbyPlayers().filter(::canSendRgb)
         if (viewers.isNotEmpty()) CompanionScreens.frame(screen, data, viewers, 1,
             encoder.encodedWidth, encoder.encodedHeight, encoder.streamId, number, keyframe)
     }

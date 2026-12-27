@@ -14,23 +14,66 @@ import org.bukkit.event.player.PlayerQuitEvent
 import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.plugin.messaging.PluginMessageListener
 
-/** A client discards its screen layouts when it changes level. */
+/** Protocol 5 clients can display eight RGB screens. Keep extra screens on vanilla maps. */
 internal class ScreenSubscriptions {
     private val viewers = ConcurrentHashMap<Int, MutableSet<UUID>>()
-
-    fun join(anchor: Int, id: UUID) =
-        viewers.computeIfAbsent(anchor) { ConcurrentHashMap.newKeySet() }.add(id)
+    private val counts = ConcurrentHashMap<UUID, Int>()
 
     fun contains(anchor: Int, id: UUID) = viewers[anchor]?.contains(id) == true
-    fun leave(anchor: Int, id: UUID) = viewers[anchor]?.remove(id) == true
-    fun departed(anchor: Int, nearby: Set<UUID>): List<UUID> {
-        val known = viewers[anchor] ?: return emptyList()
-        return known.filter { it !in nearby && known.remove(it) }
-    }
     fun hasViewers(anchor: Int) = !viewers[anchor].isNullOrEmpty()
-    fun retire(anchor: Int): Set<UUID> = viewers.remove(anchor).orEmpty()
-    fun forget(id: UUID) = viewers.values.forEach { it.remove(id) }
-    fun clear() = viewers.clear()
+    fun available(anchor: Int, id: UUID) = (counts[id] ?: 0) < LIMIT || contains(anchor, id)
+
+    // Different encoders can race for the last slot. Keep membership and counts in sync without locking frame reads.
+    @Synchronized fun join(anchor: Int, id: UUID): Boolean {
+        val count = counts[id] ?: 0
+        if (count >= LIMIT || !viewers.computeIfAbsent(anchor) { ConcurrentHashMap.newKeySet() }.add(id)) return false
+        counts[id] = count + 1
+        return true
+    }
+
+    inline fun subscribe(anchor: Int, id: UUID, sendLayout: () -> Unit): Boolean {
+        if (contains(anchor, id)) return true
+        if (!join(anchor, id)) return false
+        try {
+            sendLayout()
+        } catch (failure: Exception) {
+            leave(anchor, id)
+            throw failure
+        }
+        return true
+    }
+
+    private fun release(id: UUID) {
+        counts.computeIfPresent(id) { _, count -> if (count == 1) null else count - 1 }
+    }
+
+    @Synchronized fun leave(anchor: Int, id: UUID): Boolean {
+        val known = viewers[anchor] ?: return false
+        if (!known.remove(id)) return false
+        if (known.isEmpty()) viewers.remove(anchor)
+        release(id)
+        return true
+    }
+
+    @Synchronized fun departed(anchor: Int, nearby: Set<UUID>): List<UUID> {
+        val known = viewers[anchor] ?: return emptyList()
+        return known.filter { it !in nearby && leave(anchor, it) }
+    }
+
+    @Synchronized fun retire(anchor: Int): Set<UUID> =
+        viewers.remove(anchor).orEmpty().also { it.forEach(::release) }
+
+    @Synchronized fun forget(id: UUID) {
+        counts.remove(id)
+        viewers.values.removeIf { it.remove(id) && it.isEmpty() }
+    }
+
+    @Synchronized fun clear() {
+        viewers.clear()
+        counts.clear()
+    }
+
+    private companion object { const val LIMIT = 8 }
 }
 
 /** Only negotiated clients receive RGB. No media URL or authentication token leaves the server. */
@@ -57,27 +100,25 @@ object CompanionScreens : Listener, PluginMessageListener {
         }
     }
     fun capable(player: Player) = clients.contains(player.uniqueId)
+    internal fun available(anchor: Int, player: Player) = capable(player) && subscribers.available(anchor, player.uniqueId)
     internal fun subscribed(anchor: Int, player: Player) = subscribers.contains(anchor, player.uniqueId)
     private val sequence = java.util.concurrent.atomic.AtomicInteger()
     fun frame(screen: Screen, jpeg: ByteArray, players: List<Player>, codec: Int = 0, width: Int = 0, height: Int = 0, stream: Int = 0, frame: Int = 0, keyframe: Boolean = true) {
         require(jpeg.size <= ScreenFramePackets.MAX_BYTES)
         val ids = screen.flatMapIds
         require(ids.size == screen.columns * screen.rows && ids.size in 1..MAX_SCREEN_MAPS)
-        val viewers = players.filter(::capable)
-        if (viewers.isEmpty()) return
+        if (players.isEmpty()) return
         val anchor = ids.first()
         // Queue the layout and first frame on the same transport, in that order.
         val manager = PacketEvents.getAPI().playerManager
         var layout: WrapperPlayServerPluginMessage? = null
-        for (viewer in viewers) {
-            if (!subscribers.join(anchor, viewer.uniqueId)) continue
-            try {
+        val viewers = players.filter { viewer ->
+            capable(viewer) && subscribers.subscribe(anchor, viewer.uniqueId) {
                 val packet = layout ?: metadataPacket(screen).also { layout = it }
                 manager.sendPacketSilently(viewer, packet)
-            } catch (failure: Exception) {
-                subscribers.leave(anchor, viewer.uniqueId)
-                throw failure
             }
+        }.ifEmpty {
+            return
         }
         val number = sequence.incrementAndGet()
         ScreenFramePackets.emit(
