@@ -45,15 +45,11 @@ class ScreenManager : PluginKoinComponent {
 
     private val frameVisibilityKey by lazy { NamespacedKey(plugin, "screen_frame_visible") }
     private val screens = ConcurrentHashMap<String, Screen>()
-    private val activePlayers = ConcurrentHashMap<String, VideoPlayer>()
     private val playbackLock = Any()
-    private val playbackRequests = mutableMapOf<String, Any>()
-    private val activeIdentifiers = ConcurrentHashMap<String, String>()
-    private val activeArtwork = ConcurrentHashMap<String, String>()
-    private val activeYouTubeMusic = ConcurrentHashMap<String, Boolean>()
     private data class SubtitleState(val session: JellyfinClient.Session, val mediaId: String,
         val tracks: List<JellyfinClient.SubtitleTrack>, val overlay: ScreenSubtitles, var request: Any = Any())
     private val subtitleStates = ConcurrentHashMap<String, SubtitleState>()
+    private val playbacks = ScreenPlaybacks { subtitleStates.remove(it)?.overlay?.stop() }
     private var shuttingDown = false
     private val selectionSessions = ConcurrentHashMap<UUID, ScreenSelectionSession>()
 
@@ -75,10 +71,7 @@ class ScreenManager : PluginKoinComponent {
             shuttingDown = true
             subtitleStates.values.forEach { it.overlay.stop(immediate = true) }
             subtitleStates.clear()
-            playbackRequests.clear()
-            requestedPositions.clear()
-            activePlayers.values.forEach { it.stop() }
-            activePlayers.clear()
+            playbacks.shutdown()
         }
         selectionSessions.clear()
         saveScreens()
@@ -248,7 +241,7 @@ class ScreenManager : PluginKoinComponent {
     fun getAllScreens(): Collection<Screen> = screens.values
 
     fun isVideoMapFor(viewerId: UUID, mapId: Int): Boolean =
-        activePlayers.values.any { it.isDisplayingMap(viewerId, mapId) }
+        playbacks.isVideoMapFor(viewerId, mapId)
 
     fun getScreenForJukebox(block: Block): Screen? {
         return screens.values.firstOrNull { it.isLinkedTo(block) }
@@ -305,8 +298,6 @@ class ScreenManager : PluginKoinComponent {
         }
     }
 
-    private val requestedPositions = java.util.concurrent.ConcurrentHashMap<String, Long>()
-
     fun onJukeboxPlay(
         block: Block,
         identifier: String,
@@ -327,15 +318,18 @@ class ScreenManager : PluginKoinComponent {
 
     fun onJukeboxPause(block: Block, paused: Boolean) {
         val screen = getScreenForJukebox(block) ?: return
-        val player = activePlayers[screen.name.lowercase(Locale.ROOT)] ?: return
+        val player = playbacks[screen.name.lowercase(Locale.ROOT)]?.player ?: return
         player.isPaused = paused
     }
 
     fun onJukeboxSeek(block: Block, positionMs: Long) {
         val screen = getScreenForJukebox(block) ?: return
         val lower = screen.name.lowercase(Locale.ROOT)
-        requestedPositions[lower] = positionMs.coerceAtLeast(0)
-        activePlayers[lower]?.seek(positionMs)
+        synchronized(playbackLock) {
+            val request = playbacks[lower] ?: return
+            request.positionMs = positionMs.coerceAtLeast(0)
+            request.player?.seek(request.positionMs)
+        }
     }
 
     fun playVideo(
@@ -349,29 +343,19 @@ class ScreenManager : PluginKoinComponent {
         val lower = screen.name.lowercase(Locale.ROOT)
         val request = synchronized(playbackLock) {
             if (shuttingDown) return
-            stopVideo(screen)
-            activeIdentifiers[lower] = identifier
-            // Missing artwork is normal for local files and private media.
-            if (artworkUrl != null) activeArtwork[lower] = artworkUrl
-            else activeArtwork.remove(lower)
-            activeYouTubeMusic[lower] = isYouTubeMusic
-            Any().also {
-                playbackRequests[lower] = it
-                requestedPositions[lower] = startPositionMs
+            if (!config.screen.enabled) {
+                playbacks.stop(lower)
+                return
             }
+            playbacks.begin(lower, startPositionMs)
         }
 
         scope.launch(Dispatchers.IO) {
-            if (!config.screen.enabled) return@launch
-
             val stage = java.util.concurrent.atomic.AtomicReference("Resolving video source")
             val started = System.nanoTime()
             val progress = launch {
                 while (isActive) {
-                    val current = synchronized(playbackLock) {
-                        !shuttingDown && playbackRequests[lower] === request
-                    }
-                    if (!current || activePlayers[lower]?.hasRenderedFrame == true) break
+                    if (playbacks[lower] !== request || request.player?.hasRenderedFrame == true) break
                     val message = Component.text(
                         "Loading video '${screen.name}': ${stage.get()}… (${(System.nanoTime() - started) / 1_000_000_000}s)",
                         NamedTextColor.YELLOW
@@ -379,7 +363,7 @@ class ScreenManager : PluginKoinComponent {
                     for (viewer in PlayerAudience.nearby(screen.worldName, screen.centerX, screen.centerY,
                         screen.centerZ, config.screen.maxDistance.coerceIn(8, 128).toDouble())) {
                         suspendSyncFor(viewer, null, plugin) {
-                            if (viewer.isOnline && synchronized(playbackLock) { playbackRequests[lower] === request })
+                            if (viewer.isOnline && playbacks[lower] === request)
                                 viewer.sendActionBar(message)
                         }
                     }
@@ -446,8 +430,7 @@ class ScreenManager : PluginKoinComponent {
                     onProgress = { stage.set(it) }
                 ) ?: config.screen.ffmpegPath
 
-                lateinit var videoPlayer: VideoPlayer
-                videoPlayer = VideoPlayer(
+                val videoPlayer = VideoPlayer(
                     screen = screen,
                     sourceUrl = resolvedUrl,
                     sourceAuthorization = sourceAuthorization,
@@ -473,27 +456,25 @@ class ScreenManager : PluginKoinComponent {
                         { posMs -> jfClient.videoStreamUrl(jellyfin.first.session, jellyfin.second.mediaId, jfVideoMaxHeight, posMs) }
                     } else null,
                     onCompletion = {
-                        synchronized(playbackLock) {
-                            if (activePlayers.remove(lower, videoPlayer)) subtitleStates.remove(lower)?.overlay?.stop()
-                        }
+                        synchronized(playbackLock) { playbacks.finish(lower, request) }
                     }
                 )
 
                 synchronized(playbackLock) {
                     // URL resolution and FFmpeg setup can finish after a stop or newer play request.
-                    if (shuttingDown || playbackRequests[lower] !== request) return@launch
+                    if (shuttingDown || playbacks[lower] !== request) return@launch
                     plugin.slF4JLogger.info(
                         "Screen '${screen.name}' playback starting: source='${VideoPlayer.describeSource(resolvedUrl)}', ffmpeg='$resolvedFfmpegPath'"
                     )
-                    activePlayers[lower] = videoPlayer
+                    request.player = videoPlayer
                     stage.set("Buffering first frame")
-                    videoPlayer.start(requestedPositions[lower] ?: startPositionMs)
+                    videoPlayer.start(request.positionMs)
                 }
                 if (jellyfin != null) {
                     val tracks = try { JellyfinClient().getSubtitleTracks(jellyfin.first.session, jellyfin.second.mediaId) }
                         catch (_: Exception) { plugin.slF4JLogger.warn("Could not list subtitles for screen '${screen.name}'."); emptyList() }
                     synchronized(playbackLock) {
-                        if (shuttingDown || playbackRequests[lower] !== request || activePlayers[lower] !== videoPlayer) return@launch
+                        if (shuttingDown || playbacks[lower] !== request) return@launch
                         val overlay = ScreenSubtitles(screen, videoPlayer)
                         subtitleStates[lower] = SubtitleState(jellyfin.first.session, jellyfin.second.mediaId, tracks, overlay)
                         overlay.start()
@@ -501,25 +482,19 @@ class ScreenManager : PluginKoinComponent {
                     }
                 }
                 // Keep reporting while FFmpeg opens the stream and decodes its first frame.
-                while (synchronized(playbackLock) { playbackRequests[lower] === request } &&
-                    activePlayers[lower] === videoPlayer && !videoPlayer.hasRenderedFrame) delay(250L)
+                while (playbacks[lower] === request && !videoPlayer.hasRenderedFrame) delay(250L)
             } finally {
                 progress.cancel()
+                if (request.player == null) {
+                    synchronized(playbackLock) { playbacks.finish(lower, request) }
+                }
             }
         }
     }
 
     fun stopVideo(screen: Screen) {
         val lower = screen.name.lowercase(Locale.ROOT)
-        synchronized(playbackLock) {
-            subtitleStates.remove(lower)?.overlay?.stop()
-            playbackRequests.remove(lower)
-            requestedPositions.remove(lower)
-            activeIdentifiers.remove(lower)
-            activeArtwork.remove(lower)
-            activeYouTubeMusic.remove(lower)
-            activePlayers.remove(lower)?.stop()
-        }
+        synchronized(playbackLock) { playbacks.stop(lower) }
     }
 
     val maxVideoFps: Int get() = config.screen.fps.coerceIn(5, 30)
@@ -537,7 +512,7 @@ class ScreenManager : PluginKoinComponent {
         if (isDitheringEnabled(screen)) config.screen.ditherStrength.takeIf { it > 0 }?.coerceIn(1, 32) ?: 12 else 0
 
     private fun refreshActivePlayerDithering(screen: Screen) {
-        activePlayers[screen.name.lowercase(Locale.ROOT)]?.updateDithering(
+        playbacks[screen.name.lowercase(Locale.ROOT)]?.player?.updateDithering(
             strength = effectiveDitherStrength(screen),
             mode = effectiveDitherMode(screen),
             distanceAdaptive = isDistanceAdaptiveDithering(screen)
@@ -584,7 +559,7 @@ class ScreenManager : PluginKoinComponent {
         if (fps != null && fps !in 1..maxVideoFps) return false
         synchronized(playbackLock) {
             screen.videoFps = fps
-            activePlayers[screen.name.lowercase(Locale.ROOT)]?.updateFrameRate(screen.effectiveVideoFps(maxVideoFps))
+            playbacks[screen.name.lowercase(Locale.ROOT)]?.player?.updateFrameRate(screen.effectiveVideoFps(maxVideoFps))
         }
         saveScreens()
         return true
