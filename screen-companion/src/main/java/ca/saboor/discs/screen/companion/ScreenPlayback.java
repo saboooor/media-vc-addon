@@ -1,12 +1,12 @@
 package ca.saboor.discs.screen.companion;
 
+import ca.saboor.discs.screen.companion.ScreensClient.Texture;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.resources.Identifier;
 
 import javax.imageio.ImageIO;
@@ -16,10 +16,10 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-public class ScreensClient implements ClientModInitializer {
+/** Shared networking, decoding and per-screen lifetime across Minecraft renderers. */
+public abstract class ScreenPlayback implements ClientModInitializer {
     private record Encoded(long session, long revision, byte[] jpeg, int columns, int rows, int[] maps, FrameAssembler.Frame video) {}
     private record Decoded(long session, long revision, int[] pixels, int width, int height, int columns, int rows, int[] maps) {}
-    public record Texture(Identifier id, DynamicTexture image, int columns, int rows, int[] maps) {}
     private static final FrameAssembler assembler = new FrameAssembler();
     private static final Map<Integer, Integer> anchors = new HashMap<>();
     private static final Map<Integer, Integer> tileIndices = new HashMap<>();
@@ -131,26 +131,42 @@ public class ScreensClient implements ClientModInitializer {
         int width = frame.width, height = frame.height;
         if (width > 8192 || height > 8192) return;
         Texture texture = textures.get(id);
-        if (texture != null && (texture.columns != frame.columns || texture.rows != frame.rows
-                || texture.image.getPixels() == null || texture.image.getPixels().getWidth() != width
-                || texture.image.getPixels().getHeight() != height || !Arrays.equals(texture.maps, frame.maps))) { release(id); texture = null; }
-        if (texture == null) {
-            if (textures.size() >= LIMIT) release(textures.keySet().iterator().next());
-            Identifier name = Identifier.fromNamespaceAndPath("vcb_screens", "screen/" + id);
-            var image = new NativeImage(width, height, false);
-            var dynamic = new DynamicTexture(() -> "VCB video screen " + id, image);
-            Minecraft.getInstance().getTextureManager().register(name, dynamic);
-            texture = new Texture(name, dynamic, frame.columns, frame.rows, frame.maps.clone());
-            textures.put(id, texture);
-            for (int i = 0; i < frame.maps.length; i++) {
-                anchors.put(frame.maps[i], id);
-                tileIndices.put(frame.maps[i], i);
+        if (texture != null) {
+            NativeImage image = texture.pixels();
+            if (texture.columns() == frame.columns && texture.rows() == frame.rows
+                    && image != null && image.getWidth() == width && image.getHeight() == height
+                    && Arrays.equals(texture.maps(), frame.maps)) {
+                writePixels(image, frame.pixels);
+                texture.upload();
+                return;
+            }
+            release(id);
+        }
+        if (textures.size() >= LIMIT) release(textures.keySet().iterator().next());
+        Identifier name = Identifier.fromNamespaceAndPath("vcb_screens", "screen/" + id);
+        NativeImage image = new NativeImage(width, height, false);
+        try {
+            // Both Minecraft texture constructors upload the supplied image immediately.
+            writePixels(image, frame.pixels);
+            texture = Texture.create(name, image, frame.columns, frame.rows, frame.maps.clone());
+        } catch (RuntimeException | Error failure) {
+            image.close();
+            throw failure;
+        }
+        textures.put(id, texture);
+        for (int i = 0; i < frame.maps.length; i++) {
+            anchors.put(frame.maps[i], id);
+            tileIndices.put(frame.maps[i], i);
+        }
+    }
+
+    static void writePixels(NativeImage image, int[] pixels) {
+        int width = image.getWidth(), height = image.getHeight();
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                image.setPixel(x, y, pixels[y * width + x] | 0xff000000);
             }
         }
-        NativeImage image = texture.image.getPixels();
-        if (image == null) return;
-        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) image.setPixel(x, y, frame.pixels[y * width + x] | 0xff000000);
-        texture.image.upload();
     }
 
     public static Texture surface(int mapId) {
@@ -167,12 +183,12 @@ public class ScreensClient implements ClientModInitializer {
     private static void release(int id) {
         Texture old = textures.remove(id);
         if (old != null) {
-            for (int map : old.maps) {
+            for (int map : old.maps()) {
                 anchors.remove(map, id);
                 tileIndices.remove(map);
             }
             renderedScreens.remove(id);
-            Minecraft.getInstance().getTextureManager().release(old.id);
+            old.close();
         }
     }
     private static void reset() {

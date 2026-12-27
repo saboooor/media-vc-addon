@@ -7,5 +7,5 @@
   "environment": "client",
   "entrypoints": { "client": ["ca.saboor.discs.screen.companion.ScreensClient"] },
   "mixins": ["vcb-screens.mixins.json"],
-  "depends": { "fabricloader": ">=0.19.5", "minecraft": "${minecraft_version}", "java": ">=${java_version}", "fabric-api": "*" }
+  "depends": { "fabricloader": ">=${loader_version}", "minecraft": "${minecraft_version}", "java": ">=${java_version}", "fabric-api": "*" }
 }

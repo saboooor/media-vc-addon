@@ -7,8 +7,8 @@ Video retains the configured screen FPS. Companion texture resolution is indepen
 ## Install
 
 1. Replace the server's discs plugin with the updated `vc-addon-discs/plugin/build/libs/vc-addon-discs-1.2.1.jar` and restart. Both server and companion must use protocol v5; older companions fall back to vanilla maps.
-2. Install Fabric Loader 0.19.5 or later and Fabric API matching your Minecraft version.
-3. Put `screen-companion/build/libs/vcb-screen-companion-0.1.0.jar` in the client's `mods` directory. The same JAR supports all six Minecraft versions below. Remove any separately installed companion JAR first.
+2. Install Fabric API for your Minecraft version and Fabric Loader 0.20.1 or later. For Minecraft 1.21.11 through 26.3, Loader 0.19.5 or later also works.
+3. Put `screen-companion/build/libs/vcb-screen-companion-0.1.0.jar` in the client's `mods` directory. The same JAR supports all eight Minecraft versions below. Remove any separately installed companion JAR first.
 4. Join and play a linked screen normally. Negotiation happens automatically within five seconds. Clients on servers without the updated plugin behave normally.
 
 | Minecraft | Client Java | Optional single-version build output |
@@ -19,6 +19,8 @@ Video retains the configured screen FPS. Companion texture resolution is indepen
 | 26.1.2 | 25+ | `mc2612/build/libs/vcb-screen-companion-26.1.2-0.1.0.jar` |
 | 26.2 | 25+ | `mc262/build/libs/vcb-screen-companion-26.2-0.1.0.jar` |
 | 26.3 | 25+ | `mc263/build/libs/vcb-screen-companion-26.3-0.1.0.jar` |
+| 26.4 | 25+ | `mc264/build/libs/vcb-screen-companion-26.4-0.1.0.jar` |
+| 26.4.1 | 25+ | `mc2641/build/libs/vcb-screen-companion-26.4.1-0.1.0.jar` |
 
 In the server's `discs.toml`, under `[screen]`, `companion_rgb = true` enables negotiation and `companion_quality = 85` sets JPEG quality (40–95). Set `companion_rgb = false` before restarting playback to disable RGB. Dithering and Oklab palette conversion affect vanilla fallback only, not RGB clients.
 
@@ -26,9 +28,9 @@ When `[screen].map_size_limit` is smaller than the physical screen, vanilla view
 
 ## Build and verify
 
-Run `./gradlew build` here to build and test all six targets and create the universal JAR in `build/libs/`. Use `./gradlew universalJar` to package without running tests, or `./gradlew :mc12111:build` for one standalone target. Gradle downloads the matching Java toolchains.
+Run `./gradlew build` here to build and test all eight targets and create the universal JAR in `build/libs/`. Use `./gradlew universalJar` to package without running tests, or `./gradlew :mc12111:build` for one standalone target. Gradle downloads the matching Java toolchains.
 
-The universal JAR contains six nested Fabric mods. Fabric Loader selects the implementation whose exact Minecraft and Java dependencies match; the outer mod requires an implementation so unsupported versions fail clearly. Each implementation has a distinct version to keep the alternatives separate during dependency resolution. The 1.21.11 implementation is remapped to intermediary names; 26.x implementations ship unobfuscated. Fabric API is still installed separately for your Minecraft version. This packaging supports the listed versions only, not arbitrary older or future releases.
+The universal JAR contains eight nested Fabric mods. Fabric Loader selects the implementation whose exact Minecraft and Java dependencies match; the outer mod requires an implementation so unsupported versions fail clearly. Each implementation has a distinct version to keep the alternatives separate during dependency resolution. The 1.21.11 implementation is remapped to intermediary names; 26.x implementations ship unobfuscated. Fabric API is still installed separately for your Minecraft version. This packaging supports the listed versions only, not arbitrary older or future releases.
 
 Before distributing, verify in a real client: join a server without the plugin; join with one vanilla and one companion client; start, stop, pause, seek, switch tracks, leave/re-enter screen range, reconnect, and switch worlds. Test ordinary maps, multiple screens, and resource reloads. Check edge-to-edge alignment, all wall directions, floor/ceiling screens, rotated frames, and restoration after stopping. Compiling a mixin does not replace checking its injection during game startup.
 
@@ -52,4 +54,4 @@ Resolution changes apply to newly started playback. Higher resolutions increase 
 
 The encoder keeps one pending raw frame and reuses three input buffers. Raw frames may be replaced before encoding; encoded reference frames are never coalesced. The client queues at most four access units / 8 MiB per screen. A sequence gap or overflow discards dependent frames until the next keyframe, normally within one second of encoded video. Only decoded images are coalesced for rendering. Access-unit framing introduces approximately one frame of lookahead. Late joins can wait for the next keyframe. Stop, seek, pause, FPS changes, and resolution changes release or restart the encoder as appropriate. Encoder failure or a three-second output stall switches playback to JPEG; artwork always uses JPEG.
 
-The companion bundles [JCodec 0.2.5](https://github.com/jcodec/jcodec) under its BSD license (`META-INF/LICENSE-jcodec.txt`). Decoding is software-based and adds client CPU work; 720p or JPEG can work better on slower clients. Baseline decoding, colors, sequence-gap recovery and queue limits are tested across all six Java/Minecraft targets. Real-client startup, disconnect, world change, resource reload, and sustained mixed-viewer playback still need in-game verification.
+The companion bundles [JCodec 0.2.5](https://github.com/jcodec/jcodec) under its BSD license (`META-INF/LICENSE-jcodec.txt`). Decoding is software-based and adds client CPU work; 720p or JPEG can work better on slower clients. Baseline decoding, colors, sequence-gap recovery and queue limits are tested across all eight Java/Minecraft targets. Real-client startup, disconnect, world change, resource reload, and sustained mixed-viewer playback still need in-game verification.

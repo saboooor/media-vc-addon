@@ -8,7 +8,6 @@ import net.minecraft.client.renderer.MapRenderer;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.ItemFrameRenderer;
 import net.minecraft.client.renderer.entity.state.ItemFrameRenderState;
-import net.minecraft.client.renderer.state.MapRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.core.Direction;
 import net.minecraft.world.entity.decoration.ItemFrame;
@@ -68,9 +67,7 @@ public abstract class ItemFrameVideoMixin {
         // MapRenderer's quad is 128 units wide: stretch that single quad over the screen.
         pose.scale(surface.columns() / 128.0F, surface.rows() / 128.0F, 1.0F / 128.0F);
         pose.translate(-64.0F, -64.0F, -1.0F);
-        MapRenderState video = new MapRenderState();
-        video.texture = surface.id();
-        mapRenderer.render(video, pose, collector, true, 0xF000F0);
+        surface.submit(mapRenderer, pose, collector);
         pose.popPose();
         ci.cancel();
     }

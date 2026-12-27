@@ -1,18 +1,29 @@
 plugins {
     id 'base'
-    id 'net.fabricmc.fabric-loom-remap' version '1.17.12' apply false
-    id 'net.fabricmc.fabric-loom' version '1.17.12' apply false
+    id 'net.fabricmc.fabric-loom-remap' version '1.19.7' apply false
+    id 'net.fabricmc.fabric-loom' version '1.19.7' apply false
 }
 
 group = 'ca.saboor.discs'
 version = '0.1.0'
 
-def targets = [mc12111: ['1.21.11', '0.141.6+1.21.11', 21], mc261: ['26.1', '0.145.1+26.1', 25], mc2611: ['26.1.1', '0.145.4+26.1.1', 25], mc2612: ['26.1.2', '0.155.3+26.1.2', 25], mc262: ['26.2', '0.161.0+26.2', 25], mc263: ['26.3', '0.164.0+26.3', 25]]
+def targets = [
+    mc12111: ['1.21.11', '0.141.6+1.21.11', 21],
+    mc261: ['26.1', '0.145.1+26.1', 25],
+    mc2611: ['26.1.1', '0.145.4+26.1.1', 25],
+    mc2612: ['26.1.2', '0.155.3+26.1.2', 25],
+    mc262: ['26.2', '0.161.0+26.2', 25],
+    mc263: ['26.3', '0.164.0+26.3', 25],
+    mc264: ['26.4', '0.169.4+26.4', 25],
+    mc2641: ['26.4.1', '0.170.0+26.4.1', 25],
+]
 subprojects {
     def target = targets[project.name]
+    def externalTextures = project.name in ['mc264', 'mc2641']
+    def loader = externalTextures ? '0.20.1' : '0.19.5'
     apply plugin: project.name == 'mc12111' ? 'net.fabricmc.fabric-loom-remap' : 'net.fabricmc.fabric-loom'
     group = 'ca.saboor.discs'
-    version = '0.1.0'
+    version = rootProject.version
     base.archivesName = "vcb-screen-companion-${target[0]}"
     repositories { mavenCentral() }
     dependencies {
@@ -20,7 +31,7 @@ subprojects {
         include "org.jcodec:jcodec:0.2.5"
         minecraft "com.mojang:minecraft:${target[0]}"
         if (project.name == 'mc12111') mappings loom.officialMojangMappings()
-        add(project.name == 'mc12111' ? 'modImplementation' : 'implementation', 'net.fabricmc:fabric-loader:0.19.5')
+        add(project.name == 'mc12111' ? 'modImplementation' : 'implementation', "net.fabricmc:fabric-loader:${loader}")
         add(project.name == 'mc12111' ? 'modImplementation' : 'implementation', "net.fabricmc.fabric-api:fabric-api:${target[1]}")
     }
     dependencies {
@@ -32,12 +43,17 @@ subprojects {
     sourceSets.test.resources.srcDirs = [rootProject.file('src/test/resources')]
     tasks.withType(Test).configureEach { useJUnitPlatform() }
     java { toolchain.languageVersion = JavaLanguageVersion.of(target[2]) }
-    sourceSets.main.java.srcDirs = [rootProject.file('src/main/java'), rootProject.file(project.name == 'mc12111' ? 'src/legacy/java' : 'src/modern/java')]
+    sourceSets.main.java.srcDirs = [
+        rootProject.file('src/main/java'),
+        rootProject.file(project.name == 'mc12111' ? 'src/legacy/java' : 'src/modern/java'),
+        rootProject.file(externalTextures ? 'src/mc264/java' : 'src/pre264/java')
+    ]
     sourceSets.main.resources.srcDirs = [rootProject.file('src/main/resources')]
     processResources {
+        inputs.property 'loader_version', loader
         inputs.property 'minecraft_version', target[0]
         // Distinct versions keep Loader from coalescing alternative nested mods.
-        filesMatching('fabric.mod.json') { expand minecraft_version: target[0], java_version: target[2], version: "${project.version}-mc.${target[0]}" }
+        filesMatching('fabric.mod.json') { expand loader_version: loader, minecraft_version: target[0], java_version: target[2], version: "${project.version}-mc.${target[0]}" }
     }
 }
 
