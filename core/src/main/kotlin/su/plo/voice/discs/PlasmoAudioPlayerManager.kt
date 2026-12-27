@@ -20,6 +20,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -111,12 +115,17 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
         stereoPlayerManager.shutdown()
     }
 
+    // Only speculative decoders compete for permits. Playback never acquires one.
+    private val probeSlots = Semaphore(2)
+
     /** Compare sections in the first minute, bounded by twenty wall seconds and one decoder. */
-    suspend fun analyzeMixSections(track: AudioTrack): List<ca.saboor.discs.audio.MixFeatures> {
+    suspend fun analyzeMixSections(track: AudioTrack): List<ca.saboor.discs.audio.MixFeatures> =
+        probeSlots.withPermit { analyzeSections(track) }
+
+    private suspend fun analyzeSections(track: AudioTrack): List<ca.saboor.discs.audio.MixFeatures> {
         if (track.info.isStream || !track.isSeekable) return emptyList()
         val player = stereoPlayerManager.createPlayer()
         val analysis = ca.saboor.discs.audio.MixAnalysis()
-        songEdges(track)
         val sections = mutableListOf<ca.saboor.discs.audio.MixFeatures>()
         var tap: PlaybackSpectrumTap? = null
         try {
@@ -130,6 +139,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                         features.copy(mixCueMs = features.beatAnchorMs.coerceAtLeast(windowStartMs))
                 }
                 while (decodedMs < 60_000 && player.playingTrack != null) {
+                    currentCoroutineContext().ensureActive()
                     val frame = player.provide()
                     if (frame == null) { delay(2); continue }
                     val reader = tap ?: PlaybackSpectrumTap(frame.format).also { tap = it }
@@ -159,7 +169,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
     private suspend fun songEdges(track: AudioTrack): ca.saboor.discs.audio.SongEdges? {
         if (!canScanSongEdges(track)) return null
         val key = track.identifier to track.duration
-        return edgeCache.load(key) { scanSongEdges(track) }.await()
+        return edgeCache.loadLimited(key, probeSlots) { scanSongEdges(track) }
     }
 
     private suspend fun scanSongEdges(track: AudioTrack): ca.saboor.discs.audio.SongEdges? {
@@ -170,6 +180,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
             probe.playTrack(track.makeClone())
             kotlinx.coroutines.withTimeoutOrNull(8_000L) {
                 while (!scan.headComplete && probe.playingTrack != null) {
+                    currentCoroutineContext().ensureActive()
                     val frame = probe.provide()
                     if (frame == null) { delay(2); continue }
                     val reader = tap ?: PlaybackSpectrumTap(frame.format).also { tap = it }
@@ -178,6 +189,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                 probe.playingTrack?.position = (track.duration - scan.limitMs).coerceAtLeast(0L)
                 tap?.close(); tap = null
                 while (probe.playingTrack != null) {
+                    currentCoroutineContext().ensureActive()
                     val frame = probe.provide()
                     if (frame == null) { delay(2); continue }
                     val reader = tap ?: PlaybackSpectrumTap(frame.format).also { tap = it }
@@ -311,7 +323,11 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                 val cachedEdges = edgeCache.peek(key)
                 if (cachedEdges != null) controls.setSongEdges(cachedEdges.startMs, cachedEdges.endMs)
                 else {
-                    val edges = edgeCache.load(key) { scanSongEdges(track) }
+                    val edges = edgeCache.load(key) {
+                        // Background trimming is optional. Do not queue stale work behind preloads.
+                        if (!probeSlots.tryAcquire()) return@load null
+                        try { scanSongEdges(track) } finally { probeSlots.release() }
+                    }
                     edgeUpdates = launch { edges.await()?.let { controls.setSongEnd(it.endMs) } }
                 }
             }
