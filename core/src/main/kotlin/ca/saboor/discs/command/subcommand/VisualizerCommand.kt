@@ -244,7 +244,7 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
                             val point = player.eyeLocation.toVector().add(player.eyeLocation.direction.multiply(editor.distance)).add(editor.grabOffset)
                             val base = JukeboxProgressDisplay.getBaseDisplayLocation(editor.block).add(0.0, if (editor.queueHologram) 1.4 else 0.0, 0.0).toVector()
                             val offset = point.subtract(base)
-                            fun snap(value: Double) = (if (player.isSneaking) round(value * 4) / 4 else value).coerceIn(-24.0, 24.0)
+                            fun snap(value: Double) = (if (player.isSneaking) round(value * 4) / 4 else value).coerceIn(-HologramRequest.LIMIT, HologramRequest.LIMIT)
                             display.setOffset(editor.block, snap(offset.x), snap(offset.y), snap(offset.z), persist = false, queue = editor.queueHologram)
                         }
                         player.sendActionBar(Component.text("Hologram · ${if (editor.grabbed) "MOVING · scroll: distance · sneak: snap" else "Right-click to grab"} · sneak-right-click: finish", NamedTextColor.AQUA))
