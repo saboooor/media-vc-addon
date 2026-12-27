@@ -44,15 +44,13 @@ class ScreenPlaybacksTest {
         val request = playbacks.begin("tv", 0)
         val player = VideoPlayer(screen, "", coroutineScope = this)
         request.player = player
-        // The empty source calls synchronized clearScreen. Hold it until the stale callback has run.
-        synchronized(player) {
-            player.start()
-            assertTrue(player.isPlaying)
-            playbacks.finish("tv", request)
-            assertSame(request, playbacks["tv"])
-            assertTrue(stopped.isEmpty())
-            playbacks.stop("tv")
-        }
+        // The stale callback must see a live replacement even on a fast decoder.
+        player.start(0, initiallyPaused = true)
+        assertTrue(player.isPlaying)
+        playbacks.finish("tv", request)
+        assertSame(request, playbacks["tv"])
+        assertTrue(stopped.isEmpty())
+        playbacks.stop("tv")
     }
 
     @Test fun `failed source resolution removes only its own pending request`() {
