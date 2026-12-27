@@ -144,7 +144,10 @@ class ScreenCommand : SubCommand() {
                 // Check block player is looking at
                 val targetBlock = player.getTargetBlockExact(6)
                 if (targetBlock != null && targetBlock.type == org.bukkit.Material.JUKEBOX) {
-                    screenManager.linkJukebox(name, targetBlock)
+                    if (!screenManager.linkJukebox(name, targetBlock)) {
+                        player.sendMessage(Component.text("Could not link screen '$name'. Check that the jukebox is free.", NamedTextColor.RED))
+                        return
+                    }
                     player.sendMessage(Component.text("Screen '$name' linked to targeted jukebox at (${targetBlock.x}, ${targetBlock.y}, ${targetBlock.z})!", NamedTextColor.GREEN))
                 } else {
                     player.sendMessage(Component.text("Look directly at a Jukebox within 6 blocks and run '/disc screen link $name'.", NamedTextColor.YELLOW))
@@ -158,7 +161,7 @@ class ScreenCommand : SubCommand() {
                 }
                 val name = arguments[2]
                 if (screenManager.unlinkJukebox(name)) {
-                    player.sendMessage(Component.text("Screen '$name' was unlinked and deleted.", NamedTextColor.GREEN))
+                    player.sendMessage(Component.text("Screen '$name' was unlinked. Its maps and settings were kept.", NamedTextColor.GREEN))
                 } else {
                     player.sendMessage(Component.text("Screen '$name' not found.", NamedTextColor.RED))
                 }

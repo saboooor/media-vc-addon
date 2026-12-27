@@ -47,6 +47,9 @@ class ScreenManager : PluginKoinComponent {
     private val frameVisibilityKey by lazy { NamespacedKey(plugin, "screen_frame_visible") }
     private val screens = ConcurrentHashMap<String, Screen>()
     private val playbackLock = Any()
+    @Volatile private var index = ScreenIndex(emptyList())
+    private val pendingFrameRestores = ConcurrentHashMap<UUID, Int>()
+
     private data class SubtitleState(val session: JellyfinClient.Session, val mediaId: String,
         val tracks: List<JellyfinClient.SubtitleTrack>, val overlay: ScreenSubtitles, var request: Any = Any())
     private val subtitleStates = ConcurrentHashMap<String, SubtitleState>()
@@ -91,9 +94,10 @@ class ScreenManager : PluginKoinComponent {
             for ((k, v) in loaded) {
                 screens[k.lowercase(Locale.ROOT)] = v
             }
-            for (screen in screens.values) for (row in screen.frameUuids) for (id in row) {
-                val frame = Bukkit.getEntity(UUID.fromString(id)) as? ItemFrame ?: continue
-                updateFrameVisibility(frame)
+            rebuildIndex()
+            for (id in index.frames.keys) {
+                val frame = Bukkit.getEntity(id) as? ItemFrame ?: continue
+                hideFrame(frame)
             }
         } catch (e: Exception) {
             plugin.slF4JLogger.error("Failed to load screens from $screensFile", e)
@@ -131,7 +135,7 @@ class ScreenManager : PluginKoinComponent {
     fun getSelectionSession(playerUuid: UUID): ScreenSelectionSession? {
         val session = selectionSessions[playerUuid] ?: return null
         if (session.isExpired()) {
-            selectionSessions.remove(playerUuid)
+            selectionSessions.remove(playerUuid, session)
             return null
         }
         return session
@@ -152,28 +156,56 @@ class ScreenManager : PluginKoinComponent {
     }
 
     private fun completeSelection(session: ScreenSelectionSession) {
-        selectionSessions.remove(session.playerUuid)
+        if (!selectionSessions.remove(session.playerUuid, session)) return
         val result = session.detectionResult ?: return
-        val player = Bukkit.getPlayer(session.playerUuid)
+        val player = Bukkit.getPlayer(session.playerUuid) ?: return
+        val source = session.linkedJukebox
+        if (source != null && source.type != Material.JUKEBOX) {
+            player.sendMessage(Component.text("The selected jukebox is gone.", NamedTextColor.RED))
+            return
+        }
 
-        val world = session.corner1?.world ?: return
-        val screenName = session.screenName
+        val frameIds = result.orderedFrames.map { row -> row.map { it.uniqueId } }
+        val existing = index.frames[frameIds.first().first()]
+        if (session.preLinkedJukebox != null && existing != null &&
+            existing.frameUuids == frameIds.map { row -> row.map(UUID::toString) }) {
+            if (linkJukebox(existing, session.preLinkedJukebox, replace = false))
+                player.sendMessage(Component.text("Linked existing screen '${existing.name}'.", NamedTextColor.GREEN))
+            else player.sendMessage(Component.text("The screen or jukebox is already linked.", NamedTextColor.RED))
+            return
+        }
+        createScreen(session.screenName, result, frameIds, source, player)
+    }
+
+    // Another selection may have finished while the player was choosing a jukebox.
+    @Synchronized
+    private fun createScreen(
+        screenName: String, result: ScreenGridDetector.DetectionResult, frameIds: List<List<UUID>>,
+        source: Block?, player: Player
+    ) {
         val lower = screenName.lowercase(Locale.ROOT)
+        fun reject(reason: String) = player.sendMessage(Component.text(reason, NamedTextColor.RED))
+        if (screens.containsKey(lower)) return reject("A screen named '$screenName' already exists.")
+        if (source != null && getScreenForJukebox(source) != null) return reject("This jukebox already has a screen.")
+        val world = result.orderedFrames.first().first().world
+        val existingMaps = result.orderedFrames.flatten().map { frame ->
+            if (!frame.isValid) return reject("An item frame is missing. Select the wall again.")
+            val item = frame.item
+            if (item.type.isAir) null
+            else (item.itemMeta as? MapMeta)?.takeIf { it.hasMapId() }?.mapId
+                ?: return reject("Remove non-map items from the selected frames first.")
+        }
+        index.selectionConflict(frameIds.flatten(), existingMaps)?.let { return reject(it) }
 
-        // Allocate and setup maps for each item frame
-        val frameUuids = ArrayList<List<String>>(result.rows)
         val mapIds = ArrayList<List<Int>>(result.rows)
-
         for (r in 0 until result.rows) {
-            val uuidRow = ArrayList<String>(result.columns)
             val idRow = ArrayList<Int>(result.columns)
 
             for (c in 0 until result.columns) {
                 val frame = result.orderedFrames[r][c]
-                uuidRow.add(frame.uniqueId.toString())
                 hideFrame(frame)
 
-                val existingMapId = (frame.item.itemMeta as? MapMeta)?.takeIf { it.hasMapId() }?.mapId
+                val existingMapId = existingMaps[r * result.columns + c]
                 val mapId = if (existingMapId != null) {
                     existingMapId
                 } else {
@@ -194,7 +226,6 @@ class ScreenManager : PluginKoinComponent {
                     frame.isFixed = true
                 } catch (_: Throwable) {}
             }
-            frameUuids.add(uuidRow)
             mapIds.add(idRow)
         }
 
@@ -204,21 +235,22 @@ class ScreenManager : PluginKoinComponent {
             facingName = result.facing.name,
             columns = result.columns,
             rows = result.rows,
-            frameUuids = frameUuids,
+            frameUuids = frameIds.map { row -> row.map(UUID::toString) },
             mapIds = mapIds,
-            jukeboxWorld = session.linkedJukebox?.world?.name,
-            jukeboxX = session.linkedJukebox?.x,
-            jukeboxY = session.linkedJukebox?.y,
-            jukeboxZ = session.linkedJukebox?.z,
+            jukeboxWorld = source?.world?.name,
+            jukeboxX = source?.x,
+            jukeboxY = source?.y,
+            jukeboxZ = source?.z,
             centerX = result.centerX,
             centerY = result.centerY,
             centerZ = result.centerZ
         )
 
         screens[lower] = screen
+        rebuildIndex()
         saveScreens()
 
-        player?.sendMessage(
+        player.sendMessage(
             Component.text(
                 "Screen '$screenName' (${result.columns}x${result.rows}) created successfully" +
                         if (screen.hasLinkedJukebox()) " and linked to jukebox at (${screen.jukeboxX}, ${screen.jukeboxY}, ${screen.jukeboxZ})!" else "!",
@@ -229,10 +261,14 @@ class ScreenManager : PluginKoinComponent {
 
     fun deleteScreen(screenName: String): Boolean {
         val lower = screenName.lowercase(Locale.ROOT)
-        val screen = screens.remove(lower) ?: return false
-        stopVideo(screen)
-        clearScreen(screen)
-        clearItemFrames(screen)
+        val screen = screens[lower] ?: return false
+        synchronized(screen) {
+            if (screens[lower] !== screen) return false
+            stopVideo(screen)
+            clearItemFrames(screen)
+            screens.remove(lower)
+        }
+        rebuildIndex()
         saveScreens()
         return true
     }
@@ -242,26 +278,54 @@ class ScreenManager : PluginKoinComponent {
     fun getAllScreens(): Collection<Screen> = screens.values
 
     fun isVideoMapFor(viewerId: UUID, mapId: Int): Boolean =
-        playbacks.isVideoMapFor(viewerId, mapId)
+        index.maps[mapId]?.let { playbacks[it]?.player?.isDisplayingMap(viewerId, mapId) } == true
 
-    fun getScreenForJukebox(block: Block): Screen? {
-        return screens.values.firstOrNull { it.isLinkedTo(block) }
+    @Synchronized
+    private fun rebuildIndex() {
+        index = ScreenIndex(screens.values.toList())
     }
 
-    fun getScreenForFrame(frameUuid: UUID): Screen? {
-        return screens.values.firstOrNull { it.containsFrameUuid(frameUuid) }
-    }
+    fun getScreenForJukebox(block: Block): Screen? =
+        index.linked(block.world.name, block.x, block.y, block.z)
 
-    fun linkJukebox(screenName: String, block: Block): Boolean {
-        val screen = getScreen(screenName) ?: return false
-        screen.linkJukebox(block)
-        initializeItemFrames(screen, block.world)
+    fun detachJukebox(block: Block): Boolean =
+        getScreenForJukebox(block)?.let { detach(it, block) } ?: false
+
+    fun unlinkJukebox(screenName: String): Boolean =
+        getScreen(screenName)?.let { detach(it, null) } ?: false
+
+    private fun detach(screen: Screen, expected: Block?): Boolean = synchronized(screen) {
+        if (getScreen(screen.name) !== screen || (expected != null && !screen.isLinkedTo(expected))) return false
+        if (!screen.hasLinkedJukebox()) return true
+        stopVideo(screen)
+        synchronized(this) {
+            screen.unlinkJukebox()
+            rebuildIndex()
+        }
         saveScreens()
-        return true
+        true
     }
 
-    fun unlinkJukebox(screenName: String): Boolean {
-        return deleteScreen(screenName)
+    fun getScreenForFrame(frameUuid: UUID): Screen? = index.frames[frameUuid]
+
+    fun linkJukebox(screenName: String, block: Block) = linkJukebox(screenName, block, replace = true)
+
+    fun linkJukebox(screenName: String, block: Block, replace: Boolean): Boolean =
+        getScreen(screenName)?.let { linkJukebox(it, block, replace) } ?: false
+
+    private fun linkJukebox(screen: Screen, block: Block, replace: Boolean): Boolean = synchronized(screen) {
+        if (getScreen(screen.name) !== screen) return false
+        if (screen.isLinkedTo(block)) return true
+        val moving = screen.hasLinkedJukebox()
+        if (moving && !replace) return false
+        synchronized(this) {
+            if (getScreenForJukebox(block) != null) return false
+            screen.linkJukebox(block)
+            rebuildIndex()
+        }
+        if (moving) stopVideo(screen)
+        saveScreens()
+        true
     }
 
     private fun hideFrame(frame: ItemFrame) {
@@ -279,22 +343,31 @@ class ScreenManager : PluginKoinComponent {
     }
 
     fun updateFrameVisibility(frame: ItemFrame) {
+        val removedMap = pendingFrameRestores.remove(frame.uniqueId)
         if (getScreenForFrame(frame.uniqueId) != null) hideFrame(frame)
+        else if (removedMap != null) clearFrame(frame, removedMap)
         else restoreFrameVisibility(frame)
     }
 
+    private fun clearFrame(frame: ItemFrame, mapId: Int) {
+        // Only clear our map. A different item may have been inserted while the screen was unloaded.
+        val meta = frame.item.itemMeta as? MapMeta
+        if (meta != null && meta.hasMapId() && meta.mapId == mapId) {
+            frame.setItem(ItemStack(Material.AIR), false)
+        }
+        restoreFrameVisibility(frame)
+        runCatching { frame.isFixed = false }
+    }
+
     fun clearItemFrames(screen: Screen) {
-        val world = Bukkit.getWorld(screen.worldName) ?: return
         for (r in 0 until screen.rows) {
             for (c in 0 until screen.columns) {
                 val uuidStr = screen.frameUuids.getOrNull(r)?.getOrNull(c) ?: continue
-                val uuid = try { UUID.fromString(uuidStr) } catch (_: Exception) { null } ?: continue
-                val entity = Bukkit.getEntity(uuid) as? ItemFrame ?: continue
-                entity.setItem(ItemStack(Material.AIR), false)
-                restoreFrameVisibility(entity)
-                try {
-                    entity.isFixed = false
-                } catch (_: Throwable) {}
+                val uuid = runCatching { UUID.fromString(uuidStr) }.getOrNull() ?: continue
+                val mapId = screen.mapIds.getOrNull(r)?.getOrNull(c) ?: continue
+                val frame = Bukkit.getEntity(uuid) as? ItemFrame
+                if (frame == null) pendingFrameRestores[uuid] = mapId
+                else clearFrame(frame, mapId)
             }
         }
     }

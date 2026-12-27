@@ -786,9 +786,8 @@ class ControlCommand(
             "screen_unlink" -> {
                 val sm = screenManager
                 val screen = sm?.getScreenForJukebox(session.block)
-                if (screen != null) {
-                    sm.unlinkJukebox(screen.name)
-                    player.sendMessage(Component.text("Screen '${screen.name}' unlinked and deleted.", NamedTextColor.YELLOW))
+                if (screen != null && sm.detachJukebox(session.block)) {
+                    player.sendMessage(Component.text("Screen '${screen.name}' unlinked. Its maps and settings were kept.", NamedTextColor.YELLOW))
                 }
                 show(player, session.block, screenMenu = true)
                 return

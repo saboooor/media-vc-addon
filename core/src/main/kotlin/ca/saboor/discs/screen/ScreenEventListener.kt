@@ -12,7 +12,7 @@ import org.bukkit.event.hanging.HangingBreakEvent
 import org.bukkit.event.player.PlayerInteractEntityEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.player.PlayerQuitEvent
-import org.bukkit.event.world.ChunkLoadEvent
+import com.destroystokyo.paper.event.entity.EntityAddToWorldEvent
 import org.koin.core.component.inject
 import su.plo.voice.discs.utils.PluginKoinComponent
 
@@ -98,8 +98,9 @@ class ScreenEventListener : Listener, PluginKoinComponent {
     fun onChunkUnload(event: org.bukkit.event.world.ChunkUnloadEvent) { screenManager.onSubtitleChunkUnload(event) }
 
     @EventHandler
-    fun onChunkLoad(event: ChunkLoadEvent) {
-        event.chunk.entities.filterIsInstance<ItemFrame>().forEach(screenManager::updateFrameVisibility)
+    fun onEntityAdded(event: EntityAddToWorldEvent) {
+        val frame = event.entity as? ItemFrame ?: return
+        screenManager.updateFrameVisibility(frame)
     }
 
     @EventHandler
