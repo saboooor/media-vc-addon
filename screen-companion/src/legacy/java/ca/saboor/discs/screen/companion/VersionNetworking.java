@@ -9,6 +9,8 @@ final class VersionNetworking {
         PayloadTypeRegistry.playS2C().register(ScreenMetadataPayload.TYPE, ScreenMetadataPayload.CODEC);
         PayloadTypeRegistry.playS2C().register(ClearPayload.TYPE, ClearPayload.CODEC);
         PayloadTypeRegistry.playC2S().register(HelloPayload.TYPE, HelloPayload.CODEC);
+        PayloadTypeRegistry.playS2C().register(ClockPayload.TYPE, ClockPayload.CODEC);
+        PayloadTypeRegistry.playC2S().register(ClockPayload.TYPE, ClockPayload.CODEC);
         C2SPlayChannelEvents.REGISTER.register((handler, sender, client, channels) -> ScreensClient.channelsRegistered(channels));
     }
 }

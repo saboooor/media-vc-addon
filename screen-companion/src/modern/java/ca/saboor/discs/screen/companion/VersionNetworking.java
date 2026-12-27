@@ -9,6 +9,8 @@ final class VersionNetworking {
         PayloadTypeRegistry.clientboundPlay().register(ScreenMetadataPayload.TYPE, ScreenMetadataPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(ClearPayload.TYPE, ClearPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(HelloPayload.TYPE, HelloPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(ClockPayload.TYPE, ClockPayload.CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(ClockPayload.TYPE, ClockPayload.CODEC);
         ServerboundPlayChannelEvents.REGISTER.register((handler, sender, client, channels) -> ScreensClient.channelsRegistered(channels));
     }
 }

@@ -5,7 +5,7 @@ import java.util.*;
 
 /** Reassembles bounded, ordered transport fragments into a complete JPEG or H.264 picture. */
 final class FrameAssembler {
-    record Frame(int anchor, int columns, int rows, int[] maps, byte[] jpeg, int codec, int width, int height, int stream, int number, boolean keyframe) {}
+    record Frame(int anchor, int columns, int rows, int[] maps, byte[] jpeg, int codec, int width, int height, int stream, int number, boolean keyframe, VoicePlayback.Target timing) {}
     private record Metadata(int columns, int rows, int[] maps) {}
     private static final int HEADER = 9 * Integer.BYTES;
     private static final int MAX_BYTES = 4 * 1024 * 1024 + HEADER;
@@ -24,6 +24,9 @@ final class FrameAssembler {
             payload = new byte[total - HEADER];
         }
     }
+
+    boolean known(int anchor) { return screens.containsKey(anchor); }
+    void discardPartial(int anchor) { assemblies.remove(anchor); }
 
     void clear(int anchor) {
         screens.remove(anchor);
@@ -87,6 +90,6 @@ final class FrameAssembler {
         if (codec < 0 || codec > 1 || frameNumber < 0 || key < 0 || key > 1 || reserved != 0) return null;
         if (codec == 1 && !VideoDimensions.valid(width, height)) return null;
         return new Frame(id, columns, rows, screen.maps, current.payload, codec, width, height,
-                stream, frameNumber, key == 1);
+                stream, frameNumber, key == 1, VoicePlayback.target(id, number));
     }
 }
