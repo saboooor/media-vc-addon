@@ -40,7 +40,6 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
     companion object {
         const val MAX_DISCS = 18
         private val DEVICE_ID_REGEX = Regex("\"id\"\\s*:\\s*\"([^\"]+)\"")
-        private val SEEK_OPTIONS = listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m")
     }
     private val plugin: JavaPlugin by inject()
     private val scope: CoroutineScope by inject()
@@ -383,9 +382,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                 page = "volume_menu"
             }
             action.startsWith("seek_") -> {
-                val seconds = action.substringAfterLast('_').toLongOrNull()?.coerceIn(0, 3600) ?: return
-                val delta = if (action.startsWith("seek_minus_")) -seconds else seconds
-                controls?.seekTo(controls.position + delta * 1000)
+                if (!PlaybackMenus.applySeek(controls, action)) return
                 page = "seek"
             }
             action.startsWith("fx_") -> {
@@ -416,13 +413,9 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                     body += PlaybackDialogView.progress(controls.position, controls.duration, controls.isStream)
                     body += Component.text("${if (controls.paused) "Paused" else "Playing"} · Volume ${controls.volume}%", NamedTextColor.GRAY)
                 } else body += Component.text("Jukebox is idle.")
-                if (menu == "seek" && controls?.seekable == true) {
-                    for ((seconds, label) in SEEK_OPTIONS) {
-                        buttons += "−$label" to (prefix + "seek_minus_$seconds")
-                        buttons += "+$label" to (prefix + "seek_plus_$seconds")
-                    }
-                    buttons += "Refresh progress" to (prefix + "seek")
-                    buttons += "Back to playback" to (prefix + "refresh")
+                val showSeek = menu == "seek" && controls != null && PlaybackMenus.canSeek(controls)
+                if (showSeek) {
+                    buttons += PlaybackMenus.seekButtons(prefix, controls.duration)
                 } else {
                     if (controls != null) {
                         buttons += (if (controls.paused) "Resume" else "Pause") to (prefix + "pause")
@@ -437,10 +430,10 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                     if (controls != null) {
                         buttons += "Restart playback" to (prefix + "restart")
                         buttons += "Stop playback" to (prefix + "stop")
-                        if (controls.seekable) buttons += "Seek" to (prefix + "seek")
+                        if (PlaybackMenus.canSeek(controls)) buttons += "Seek" to (prefix + "seek")
                     }
                 }
-                PlaybackMenus.Page(if (menu == "seek") "Seek" else "Jukebox controls", body, buttons)
+                PlaybackMenus.Page(if (showSeek) "Seek" else "Jukebox controls", body, buttons)
             }
         }
         try {

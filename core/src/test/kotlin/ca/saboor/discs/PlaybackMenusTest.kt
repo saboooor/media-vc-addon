@@ -5,6 +5,54 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class PlaybackMenusTest {
+    @Test fun `seek buttons fit short clips and keep each callback on its own jukebox`() {
+        for (prefix in listOf("/disc control token ", "/disc portable token ")) {
+            assertEquals(listOf(
+                "−1s" to prefix + "seek_minus_1",
+                "+1s" to prefix + "seek_plus_1",
+                "Refresh progress" to prefix + "seek",
+                "Back to playback" to prefix + "refresh"
+            ), PlaybackMenus.seekButtons(prefix, 3_000))
+        }
+    }
+
+    @Test fun `long media offers minutes and hours with the matching second counts`() {
+        val buttons = PlaybackMenus.seekButtons("box ", 14_400_000)
+        assertTrue("−30m" to "box seek_minus_1800" in buttons)
+        assertTrue("+1h" to "box seek_plus_3600" in buttons)
+        assertEquals(PlaybackDialogView.seekSteps(14_400_000).size * 2 + 2, buttons.size)
+    }
+
+    @Test fun `seek menu only accepts the exact steps shown for this track and updates video`() {
+        val controls = PlaybackControls()
+        val decoder = PlaybackControlsTest.Decoder()
+        controls.attach(decoder.player)
+        val videoPositions = mutableListOf<Long>()
+        controls.onSeek = { videoPositions += it }
+        for (action in listOf("seek_jump_15", "seek_plus_x_5", "seek_minus_-5", "seek_plus_05", "seek_plus_300")) {
+            assertFalse(PlaybackMenus.applySeek(controls, action))
+        }
+        assertTrue(videoPositions.isEmpty())
+        assertTrue(PlaybackMenus.applySeek(controls, "seek_plus_5"))
+        assertTrue(PlaybackMenus.applySeek(controls, "seek_minus_10"))
+        assertTrue(PlaybackMenus.applySeek(controls, "seek_minus_30"))
+        controls.seekTo(88_000)
+        assertTrue(PlaybackMenus.applySeek(controls, "seek_plus_5"))
+        assertEquals(listOf(35_000L, 25_000L, 0L, 88_000L, 89_999L), videoPositions)
+        assertEquals(videoPositions.last(), decoder.position)
+    }
+
+    @Test fun `seek menu ignores missing players and live or unseekable tracks`() {
+        assertFalse(PlaybackMenus.applySeek(null, "seek_plus_5"))
+        for (decoder in listOf(PlaybackControlsTest.Decoder(seekable = false), PlaybackControlsTest.Decoder(stream = true))) {
+            val controls = PlaybackControls()
+            controls.attach(decoder.player)
+            assertFalse(PlaybackMenus.canSeek(controls))
+            assertFalse(PlaybackMenus.applySeek(controls, "seek_plus_5"))
+            assertEquals(30_000L, decoder.position)
+        }
+    }
+
     @Test fun `portable and placed volume menus differ only in callback routing`() {
         val placed = PlaybackMenus.volume("/disc control token ", 40, true)
         val portable = PlaybackMenus.volume("/disc portable token ", 40, true)

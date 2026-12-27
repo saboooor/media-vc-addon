@@ -6,6 +6,39 @@ import net.kyori.adventure.text.format.NamedTextColor
 /** Identical playback submenus for placed and handheld jukeboxes. */
 internal object PlaybackMenus {
     data class Page(val title: String, val body: List<Component>, val buttons: List<Pair<String, String>>)
+
+    fun canSeek(controls: PlaybackControls): Boolean =
+        controls.seekable && !controls.isStream && PlaybackDialogView.hasSeekSteps(controls.duration)
+
+    fun seekButtons(prefix: String, durationMs: Long): List<Pair<String, String>> = buildList {
+        for (seconds in PlaybackDialogView.seekSteps(durationMs)) {
+            val label = when {
+                seconds % 3600 == 0 -> "${seconds / 3600}h"
+                seconds % 60 == 0 -> "${seconds / 60}m"
+                else -> "${seconds}s"
+            }
+            add("−$label" to (prefix + "seek_minus_$seconds"))
+            add("+$label" to (prefix + "seek_plus_$seconds"))
+        }
+        add("Refresh progress" to (prefix + "seek"))
+        add("Back to playback" to (prefix + "refresh"))
+    }
+
+    fun applySeek(controls: PlaybackControls?, action: String): Boolean {
+        if (controls == null || !canSeek(controls)) return false
+        val seconds = action.substringAfterLast('_').toIntOrNull() ?: return false
+        val duration = controls.duration
+        if (seconds !in PlaybackDialogView.seekSteps(duration)) return false
+        val delta = when (action) {
+            "seek_minus_$seconds" -> -seconds * 1000L
+            "seek_plus_$seconds" -> seconds * 1000L
+            else -> return false
+        }
+        val position = controls.position
+        controls.seekTo(if (delta >= duration - position) duration else position + delta)
+        return true
+    }
+
     fun volume(prefix: String, volume: Int, playing: Boolean): Page {
         val body = mutableListOf<Component>()
         val buttons = mutableListOf<Pair<String, String>>()

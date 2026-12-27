@@ -6,6 +6,9 @@ import org.junit.jupiter.api.Test
 
 class PlaybackDialogViewTest {
     @Test fun `seek steps scale from short clips to long movies`() {
+        for (duration in listOf(-1L, 0L, 1_000L, Long.MAX_VALUE)) {
+            assertTrue(PlaybackDialogView.seekSteps(duration).isEmpty())
+        }
         assertEquals(listOf(1), PlaybackDialogView.seekSteps(3_000))
         assertEquals(listOf(5, 10, 15), PlaybackDialogView.seekSteps(20_000))
         assertEquals(listOf(5, 10, 15, 30, 60), PlaybackDialogView.seekSteps(240_000))

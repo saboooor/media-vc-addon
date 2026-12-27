@@ -108,7 +108,7 @@ Source line weight/default volume, HTTP proxy, YouTube settings, local source se
 
 Right-click a jukebox with a custom disc or an active chest queue to open a native Paper dialog, following Lumistones' multi-action dialog pattern. The click opens controls instead of ejecting the disc. Sneak-right-click only opens controls with both hands empty, allowing blocks to be placed while holding an item. A disc aimed at a jukebox with a chest above it goes into the chest.
 
-- Use a two-column button menu to pause/resume, select queue tracks, seek backward/forward 15 seconds, and adjust volume from 0–100%.
+- Use a two-column button menu to pause/resume, select queue tracks, seek backward or forward in steps that fit the track, and adjust volume from 0–100%.
 - Click a queue track to jump to it, or stop playback entirely. Play/Pause, Refresh, and Stop playback share the first row, with Crossfade settings immediately after them.
 - Eject the disc explicitly, or play a stopped disc again.
 - View the complete chest queue as clickable track buttons with disc icons, numbered tracks, and the current track highlighted. Click a track to jump to it immediately (clicking the current track restarts it). Playback continues from the selected track in slot order.
@@ -226,7 +226,7 @@ For detailed diagnostics, enable `debug = true` in `discs.toml`, run `/disc relo
 
 ### Seeking linked video
 
-Open **Seek** in the playback dialog to jump backward or forward by 15 seconds, 30 seconds, 1 minute, or 5 minutes. The dialog stays open for repeated adjustments and has a Back button. Audio and the linked video receive the same position, clamped to the track's bounds. Static artwork is unchanged; live/unseekable tracks do not offer seeking. Video restarts its FFmpeg stream at the selected position, so network video can take time to catch up.
+Open **Seek** on a placed or handheld jukebox to jump backward or forward. The buttons adjust to the track length. A three-second clip offers one-second steps, a four-minute song offers jumps from five seconds to one minute, and a four-hour video offers jumps up to one hour. The dialog stays open for repeated adjustments and has a Back button. Audio and the linked video receive the same position, clamped to the track's bounds. Static artwork is unchanged; live/unseekable tracks do not offer seeking. Video restarts its FFmpeg stream at the selected position, so network video can take time to catch up.
 
 ### Block-display visualizer
 
