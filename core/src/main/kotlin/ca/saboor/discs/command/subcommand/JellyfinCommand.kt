@@ -435,7 +435,7 @@ class JellyfinCommand(private val library: JellyfinLibrary) : SubCommand(), List
         player.closeInventory()
         message(player, "Loading ${media.label}...")
         run(player) {
-            val identifier = library.grant(connection, media)
+            val identifier = library.reserve(connection, media)
             var burned = false
             try {
                 val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
@@ -455,7 +455,7 @@ class JellyfinCommand(private val library: JellyfinLibrary) : SubCommand(), List
                     burned = true
                     message(player, "Disc burned: ${media.label}")
                 }
-            } finally { if (!burned) library.revoke(identifier) }
+            } finally { library.finishBurn(identifier, burned) }
         }
     }
 }

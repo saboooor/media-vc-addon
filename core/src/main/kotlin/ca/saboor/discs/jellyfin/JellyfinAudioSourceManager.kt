@@ -4,6 +4,7 @@ import java.io.DataInput
 import java.io.DataOutput
 import java.net.SocketTimeoutException
 import java.util.UUID
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 import java.util.concurrent.ConcurrentHashMap
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.container.MediaContainer
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.container.MediaContainerRegistry
@@ -17,16 +18,60 @@ import su.plo.voice.lavaplayer.libs.org.apache.http.message.BasicHeader
 
 class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
     private val ffmpeg: () -> String = { "ffmpeg" }) : AudioSourceManager {
-    private class Backend(val session: JellyfinClient.Session, val source: HttpAudioSourceManager)
+    private class Backend(val session: JellyfinClient.Session, val source: HttpAudioSourceManager) {
+        private var users = 0
+        private var retired = false
+
+        fun <T> use(action: () -> T): T {
+            synchronized(this) {
+                if (retired) throw JellyfinException("Jellyfin connection changed. Restart playback.")
+                users++
+            }
+            try { return action() }
+            finally {
+                synchronized(this) {
+                    if (--users == 0 && retired) source.shutdown()
+                }
+            }
+        }
+        @Synchronized fun retire() {
+            if (retired) return
+            retired = true
+            if (users == 0) source.shutdown()
+        }
+
+        fun load(manager: AudioPlayerManager, url: String, label: String): InternalAudioTrack = use {
+            val track = source.loadItem(manager, AudioReference(url, label)) as? InternalAudioTrack
+                ?: throw JellyfinException("Jellyfin did not return a supported audio file.")
+            ManagedTrack(track, this)
+        }
+    }
+
+    // A prepared or discarded clone owns no resource. Actual decoding pins the backend.
+    private class ManagedTrack(val track: InternalAudioTrack, val backend: Backend) : DelegatedAudioTrack(track.info) {
+        override fun getSourceManager() = track.sourceManager
+        override fun isSeekable() = track.isSeekable
+        override fun getDuration() = track.duration
+        override fun makeShallowClone() = ManagedTrack(track.makeClone() as InternalAudioTrack, backend)
+        override fun process(executor: LocalAudioTrackExecutor) = backend.use { processDelegate(track, executor) }
+    }
     private val client = JellyfinClient()
     private val backends = ConcurrentHashMap<UUID, Backend>()
+    private val retirement = library.onRetire { old ->
+        backends.computeIfPresent(old.id) { _, backend ->
+            if (backend.session !== old.session) backend else { backend.retire(); null }
+        }
+    }
+    internal val backendCount get() = backends.size
     override fun getSourceName() = "jellyfin"
     override fun loadItem(manager: AudioPlayerManager, reference: AudioReference): AudioItem? {
         if (!reference.identifier.startsWith("jellyfin:")) return null
         val (connection, grant) = library.resolve(reference.identifier)
         val backend = backends.compute(connection.id) { _, old ->
+            if (library.connection(connection.owner)?.session !== connection.session)
+                throw JellyfinException("Jellyfin connection changed. Restart playback.")
             if (old?.session === connection.session) old else {
-                old?.source?.shutdown()
+                old?.retire()
                 val registry = MediaContainerRegistry(MediaContainer.asList().map {
                     if (it === MediaContainer.MKV.probe) ProgressiveMatroskaContainerProbe() else it
                 })
@@ -49,13 +94,11 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
         // Only this trusted, fixed Jellyfin route receives the user's header. Never follow references/redirects.
         val url = client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", transcode = connection.transcodingEnabled)
         return try {
-            val track = backend.source.loadItem(manager, AudioReference(url, grant.label)) as? AudioTrack
-                ?: throw JellyfinException("Jellyfin did not return a supported audio file.")
+            val track = backend.load(manager, url, grant.label)
             if (!connection.transcodingEnabled || (grant.type ?: "Audio") in listOf("Audio", "AudioBook")) track
-            else JellyfinTranscodedTrack(track as InternalAudioTrack, grant.durationMs, { position ->
+            else JellyfinTranscodedTrack(track, grant.durationMs, { position ->
                 val seekUrl = client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", position)
-                backend.source.loadItem(manager, AudioReference(seekUrl, grant.label)) as? InternalAudioTrack
-                    ?: throw JellyfinException("Jellyfin did not return a supported audio file.")
+                backend.load(manager, seekUrl, grant.label)
             }, audioTracks = {
                 val current = library.resolve(reference.identifier)
                 client.getAudioTracks(current.first.session, current.second.mediaId)
@@ -65,8 +108,7 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
                 if (current.first.session !== connection.session) throw JellyfinException("Jellyfin connection changed. Restart playback.")
                 val audioUrl = if (selected == null) client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", position)
                     else client.selectedAudioStreamUrl(connection.session, grant.mediaId, selected, position)
-                backend.source.loadItem(manager, AudioReference(audioUrl, grant.label)) as? InternalAudioTrack
-                    ?: throw JellyfinException("Jellyfin did not return supported audio for this track.")
+                backend.load(manager, audioUrl, grant.label)
             })
         } catch (e: FriendlyException) {
             if (!connection.transcodingEnabled && e.message?.contains("supported audio tracks", true) == true) {
@@ -88,5 +130,9 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
     override fun isTrackEncodable(track: AudioTrack) = false
     override fun encodeTrack(track: AudioTrack, output: DataOutput) { throw UnsupportedOperationException() }
     override fun decodeTrack(info: AudioTrackInfo, input: DataInput): AudioTrack? = null
-    override fun shutdown() { backends.values.forEach { it.source.shutdown() }; backends.clear() }
+    override fun shutdown() {
+        retirement.close()
+        backends.values.forEach { it.retire() }
+        backends.clear()
+    }
 }

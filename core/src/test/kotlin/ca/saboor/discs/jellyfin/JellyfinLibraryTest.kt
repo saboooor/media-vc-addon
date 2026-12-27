@@ -13,6 +13,26 @@ class JellyfinLibraryTest {
         JellyfinClient.Session(url, "0123456789abcdef0123456789abcdef", token, UUID.randomUUID().toString())
     private val song = JellyfinClient.Media("abcdef0123456789abcdef0123456789", "Song", "Artist", "Album", 90000)
 
+    @Test fun `duplicate burns share durable grants and failures cannot revoke other copies`() {
+        var writes = 0
+        val library = JellyfinLibrary(folder.resolve("burn.json")) { _, _ -> writes++ }
+        val owner = UUID.randomUUID()
+        val connection = library.connect(owner, session())
+        val first = library.reserve(connection, song)
+        val other = library.reserve(connection, song)
+        assertEquals(first, other)
+        library.finishBurn(first, false)
+        assertEquals(owner, library.resolve(other).first.owner)
+        library.finishBurn(other, true)
+        library.finishBurn(library.reserve(connection, song), false)
+        assertEquals(first, library.grant(connection, song))
+        assertEquals(2, writes)
+        val different = library.reserve(connection, song.copy(durationMs = song.durationMs + 1))
+        library.finishBurn(different, false)
+        assertThrows(JellyfinException::class.java) { library.resolve(different) }
+        assertEquals(owner, library.resolve(first).first.owner)
+    }
+
     @Test fun `disc references contain no credentials and selected media survives reload`() {
         val file = folder.resolve("jellyfin.json")
         val library = JellyfinLibrary(file)
