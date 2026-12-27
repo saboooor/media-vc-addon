@@ -33,27 +33,41 @@ object PlayerAudience : Listener {
     private val entries = ConcurrentHashMap<UUID, Viewer>()
     private val positions = SpatialIndex<UUID, Viewer>()
     private val worldNames = ConcurrentHashMap<String, String>()
-    // Joining precedes the client world being created. Client movement after join
-    // confirms login has been processed; use player identity to reject old sessions.
-    private val screenReady = ConcurrentHashMap<UUID, Player>()
-    fun canReceiveScreen(player: Player): Boolean = screenReady[player.uniqueId] === player
+    // Wait for the client after join, world change and respawn. Keep each
+    // acknowledgement on its own session, even if a player reconnects with the same UUID.
+    private class ScreenSession(val player: Player, @Volatile var ready: Boolean = false)
+    private val screenReady = ConcurrentHashMap<UUID, ScreenSession>()
+
+    private fun session(id: UUID, player: Player) = screenReady[id]?.takeIf { it.player === player }
+    fun canReceiveScreen(player: Player): Boolean = session(player.uniqueId, player)?.ready == true
+    internal fun levelReady(id: UUID, player: Player) {
+        session(id, player)?.ready = true
+    }
+
+    private fun awaitLevel(player: Player, location: Location, joining: Boolean = false) {
+        if (!joining && session(player.uniqueId, player) == null) return
+        screenReady[player.uniqueId] = ScreenSession(player)
+        update(player, location)
+    }
+
     fun start(plugin: JavaPlugin, scope: CoroutineScope, voiceServer: PlasmoVoiceServer?) {
         entries.clear()
         positions.clear()
         worldNames.clear()
         screenReady.clear()
-        val players = Bukkit.getOnlinePlayers().toList()
-        scope.launch {
-            for (player in players) suspendSyncFor(player, voiceServer, plugin) {
-                if (player.isOnline) {
-                    update(player, player.location)
-                    screenReady[player.uniqueId] = player
-                }
+        // A retired player's scheduler must not prevent the other online viewers from being initialized.
+        for (player in Bukkit.getOnlinePlayers().toList()) scope.launch {
+            suspendSyncFor(player, voiceServer, plugin) {
+                if (!player.isOnline) return@suspendSyncFor
+                val previous = screenReady.putIfAbsent(player.uniqueId, ScreenSession(player, ready = true))
+                if (previous == null) update(player, player.location)
             }
         }
         plugin.server.pluginManager.registerEvents(this, plugin)
     }
     private fun update(player: Player, location: Location) {
+        // Teleports and vehicle movement reach this path independently of onMove.
+        if (session(player.uniqueId, player) == null) return
         val world = location.world ?: return
         val viewer = Viewer(player, world.name, world.uid.toString(), location.x, location.y, location.z, System.nanoTime())
         entries[player.uniqueId] = viewer
@@ -62,7 +76,9 @@ object PlayerAudience : Listener {
     }
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onMove(event: PlayerMoveEvent) {
-        if (event !is PlayerTeleportEvent) screenReady[event.player.uniqueId] = event.player
+        val current = session(event.player.uniqueId, event.player) ?: return
+        // Older clients do not send PLAYER_LOADED. A server teleport is not a client acknowledgement.
+        if (!current.ready && event !is PlayerTeleportEvent) current.ready = true
         val to = event.to ?: return
         val from = event.from
         if (event !is PlayerTeleportEvent && from.world == to.world && from.x == to.x && from.y == to.y && from.z == to.z) return
@@ -72,7 +88,7 @@ object PlayerAudience : Listener {
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onTeleport(event: PlayerTeleportEvent) { event.to?.let { update(event.player, it) } }
     @EventHandler(priority = EventPriority.MONITOR)
-    fun onRespawn(event: PlayerRespawnEvent) { screenReady.remove(event.player.uniqueId); update(event.player, event.respawnLocation) }
+    fun onRespawn(event: PlayerRespawnEvent) = awaitLevel(event.player, event.respawnLocation)
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onVehicleMove(event: VehicleMoveEvent) {
         fun samplePassengers(entity: org.bukkit.entity.Entity) {
@@ -84,9 +100,16 @@ object PlayerAudience : Listener {
         }
         samplePassengers(event.vehicle)
     }
-    @EventHandler fun onJoin(event: PlayerJoinEvent) { screenReady.remove(event.player.uniqueId); update(event.player, event.player.location) }
-    @EventHandler fun onWorld(event: PlayerChangedWorldEvent) { screenReady.remove(event.player.uniqueId); update(event.player, event.player.location) }
-    @EventHandler fun onQuit(event: PlayerQuitEvent) { screenReady.remove(event.player.uniqueId); entries.remove(event.player.uniqueId); positions.remove(event.player.uniqueId) }
+    @EventHandler fun onJoin(event: PlayerJoinEvent) = awaitLevel(event.player, event.player.location, joining = true)
+    @EventHandler fun onWorld(event: PlayerChangedWorldEvent) = awaitLevel(event.player, event.player.location)
+    @EventHandler fun onQuit(event: PlayerQuitEvent) {
+        val id = event.player.uniqueId
+        val current = session(id, event.player) ?: return
+        if (screenReady.remove(id, current)) {
+            entries.remove(id)
+            positions.remove(id)
+        }
+    }
     fun viewer(playerId: UUID): Viewer? = entries[playerId]
     fun positions(world: String, x: Double, y: Double, z: Double, range: Double): List<Viewer> =
         positions.nearby(worldNames[world] ?: world, x, y, z, range)
