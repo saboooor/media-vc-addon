@@ -1,6 +1,7 @@
 package ca.saboor.discs
 
 import java.lang.reflect.Proxy
+import kotlinx.coroutines.*
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.AudioPlayer
@@ -8,6 +9,38 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.Audio
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrackInfo
 
 class PlaybackControlsTest {
+    @Test fun `pause suspends until resume failure or cancellation`() = runBlocking {
+        val controls = PlaybackControls()
+        fun waitForResume() = async(start = CoroutineStart.UNDISPATCHED) { controls.awaitResume() }
+        controls.togglePause()
+        val paused = waitForResume()
+        assertFalse(paused.isCompleted)
+        controls.togglePause()
+        withTimeout(1000) { paused.await() }
+        controls.togglePause()
+        val cancelled = waitForResume()
+        cancelled.cancelAndJoin()
+        assertTrue(controls.paused)
+        val failed = waitForResume()
+        assertFalse(failed.isCompleted)
+        controls.fail("decoder stopped")
+        withTimeout(1000) { failed.await(); controls.awaitResume() }
+        assertEquals("decoder stopped", controls.failure)
+    }
+
+
+    @Test fun `startup uses the pre-play duration and waits for the first transmitted clock`() {
+        val decoder = Decoder()
+        val controls = PlaybackControls()
+        controls.attach(decoder.player, null, 87_000L)
+        assertEquals(87_000L, controls.duration)
+        assertEquals(0L, controls.position)
+        controls.frameSent(decoder.player, 20L)
+        assertEquals(90_000L, controls.duration)
+        controls.detach(decoder.player)
+        assertEquals(0L, controls.duration)
+    }
+
     @Test fun `decoder failures do not wait for the frame transmission monitor`() {
         val controls = PlaybackControls()
         val decoder = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
