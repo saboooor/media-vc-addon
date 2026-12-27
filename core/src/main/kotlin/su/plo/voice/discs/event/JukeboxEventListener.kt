@@ -2,10 +2,11 @@ package su.plo.voice.discs.event
 
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.audio.PlaybackFailure
+import ca.saboor.discs.audio.VoiceSourceSetup
 import ca.saboor.discs.bridge.VoiceBridgeCompat
 import ca.saboor.discs.event.JukeboxBassLamps
 import ca.saboor.discs.screen.ScreenManager
-import ca.saboor.discs.svc.SvcDiscsPlugin
+import ca.saboor.discs.svc.VoiceChatOutput
 import ca.saboor.discs.utils.extend.cleanArtistName
 import ca.saboor.discs.utils.extend.cleanTrackName
 import ca.saboor.discs.utils.extend.containsArtist
@@ -72,7 +73,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
     private val screenManager: ScreenManager? by getterOrNull<ScreenManager>()
     private val debugLogger: DebugLogger by getter()
     private val sourceLine: ServerSourceLine? by getterOrNull()
-    private val svcPlugin: SvcDiscsPlugin? by getterOrNull()
+    private val svcPlugin: VoiceChatOutput? by getterOrNull()
     private val discHelper: DiscHelper by inject()
     private val jukeboxHelper: JukeboxHelper by inject()
 
@@ -508,17 +509,18 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             }
             val primarySpeaker = speakers.first ?: block
             val noteBlock = speakers.second
+            val sources = VoiceSourceSetup(coroutineContext.job)
             fun position(speaker: Block) = if (speaker == block) initialPosition
                 else Location(speaker.world, speaker.x + 0.5, speaker.y + 1.5, speaker.z + 0.5)
             fun pvAt(speaker: Block) = if (sourceLine != null && voiceServer != null) {
                 val world = voiceServer?.minecraftServer?.getWorld(speaker.world)
                 val pos = position(speaker).let { ServerPos3d(world, it.x, it.y, it.z) }
                 if (config.distance.visualizeDistance) voicePlayer?.visualizeDistance(pos.toPosition(), distance.toInt(), 0xf1c40f)
-                sourceLine?.createStaticSource(pos, if (noteBlock != null) false else !config.monoSources)?.apply { setName(trackName) }
+                sourceLine?.createStaticSource(pos, if (noteBlock != null) false else !config.monoSources)?.also(sources::register)?.apply { setName(trackName) }
             } else null
             fun svcAt(speaker: Block) = svcPlugin?.createLocationalChannel(
                 position(speaker), distance.toFloat()
-            )?.apply { setFilter { sp -> svcPlugin?.hasClient(sp.uuid) == true } }
+            )
             var sourceY = initialPosition.y
             val pvSource = pvAt(primarySpeaker)
             val svcChannel = svcAt(primarySpeaker)
@@ -555,6 +557,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     controls = controls
                 )
             }
+            sources.handOff()
             try {
                 controls.onPauseChanged = { isPaused ->
                     screenManager?.onJukeboxPause(block, isPaused)
@@ -603,9 +606,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
 
                         if (position.y != sourceY) {
                             pvSource?.let { it.position = ServerPos3d(it.position.world, position.x, position.y, position.z) }
-                            svcPlugin?.serverApi?.let { api ->
-                                svcChannel?.updateLocation(api.createPosition(position.x, position.y, position.z))
-                            }
+                            svcChannel?.updateLocation(position)
                             sourceY = position.y
                         }
 
@@ -641,8 +642,6 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     debugLogger.log("Track \"$trackName\" at ${block.location} ended")
 
                     job.cancelAndJoin()
-                    notePvSource?.remove()
-                    pvSource?.remove()
                     if (controlsByBlock[block] === controls) screenManager?.onJukeboxStop(block)
 
                     if (!scope.isActive) return@withContext

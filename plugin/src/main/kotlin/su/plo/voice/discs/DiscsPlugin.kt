@@ -19,7 +19,7 @@ import ca.saboor.discs.screen.ScreenManager
 import ca.saboor.discs.svc.SvcDiscsPlugin
 import com.github.retrooper.packetevents.PacketEvents
 import com.github.retrooper.packetevents.event.PacketListenerPriority
-import de.maxhenkel.voicechat.api.BukkitVoicechatService
+import ca.saboor.discs.svc.VoiceChatOutput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -86,7 +86,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private var progressDisplay: JukeboxProgressDisplay? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var sourceLine: ServerSourceLine
-    private var svcPlugin: SvcDiscsPlugin? = null
+    private var svcPlugin: VoiceChatOutput? = null
     private var screenManager: ScreenManager? = null
     private var screenMapPacketListener: com.github.retrooper.packetevents.event.PacketListenerCommon? = null
 
@@ -122,11 +122,8 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private fun registerSvc() {
         if (svcPlugin != null || !isSvcAvailable()) return
         try {
-            val service = server.servicesManager.load(BukkitVoicechatService::class.java)
-            if (service != null) {
-                val plugin = SvcDiscsPlugin(this)
-                service.registerPlugin(plugin)
-                svcPlugin = plugin
+            SvcDiscsPlugin.register(this)?.let {
+                svcPlugin = it
                 if (isEnabled) bindSvc()
                 slF4JLogger.info("Successfully registered Simple Voice Chat discs integration")
             }
@@ -138,14 +135,14 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private fun bindSvc() {
         svcPlugin?.let { svc ->
             KOIN_INSTANCE.loadModules(listOf(module {
-                single<SvcDiscsPlugin> { svc }
+                single<VoiceChatOutput> { svc }
             }))
         }
     }
 
     @EventHandler
     fun onServiceRegistered(event: ServiceRegisterEvent) {
-        if (isSvcAvailable() && event.provider.service == BukkitVoicechatService::class.java) {
+        if (isSvcAvailable() && event.provider.service.name == "de.maxhenkel.voicechat.api.BukkitVoicechatService") {
             registerSvc()
         }
     }
@@ -236,7 +233,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
             factory<DebugLogger> { debugLogger }
             single<DiscHelper> { discHelper }
             single<JukeboxHelper> { jukeboxHelper }
-            svcPlugin?.let { svc -> single<SvcDiscsPlugin> { svc } }
+            svcPlugin?.let { svc -> single<VoiceChatOutput> { svc } }
         }
 
         KOIN_INSTANCE = koinApplication {

@@ -1,13 +1,14 @@
 package su.plo.voice.discs
 
 import ca.saboor.discs.PlaybackControls
+import ca.saboor.discs.audio.removeAfter
 import ca.saboor.discs.audio.PlaybackFailure
 import ca.saboor.discs.audio.PlaybackSpectrumTap
 import ca.saboor.discs.audio.QualityYoutubeSourceManager
 import ca.saboor.discs.audio.StereoPcmFrameEncoder
 import ca.saboor.discs.jellyfin.JellyfinAudioSourceManager
 import ca.saboor.discs.jellyfin.JellyfinLibrary
-import de.maxhenkel.voicechat.api.audiochannel.AudioChannel
+import ca.saboor.discs.svc.VoiceChatOutput.Channel as AudioChannel
 import java.io.File
 import java.net.URI
 import java.nio.file.Path
@@ -371,14 +372,19 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
             fun cleanup(action: () -> Unit) {
                 runCatching(action).onFailure { plugin.slF4JLogger.warn("Playback cleanup failed", it) }
             }
-            pvSources.forEach { source -> cleanup { source.sendAudioEnd(sequence, distance) } }
-            svcChannels.forEach { channel -> cleanup { channel.flush() } }
+            if (streaming || sequence == 0L) {
+                pvSources.forEach { source -> cleanup { source.sendAudioEnd(sequence, distance) } }
+                svcChannels.forEach { channel -> cleanup { channel.flush() } }
+            }
             spectrumTap?.let { tap -> cleanup { tap.close() } }
             player?.let { playbackPlayer -> controls.detach(playbackPlayer); cleanup { playbackPlayer.destroy() } }
             leftEncoder?.let { cleanup { it.close() } }
             rightEncoder?.let { cleanup { it.close() } }
-            pvSources.forEach { source -> cleanup { source.remove() } }
         }
+    }.also { job ->
+        // Completion also runs if the job is cancelled before entering its body.
+        primaryPv?.removeAfter(job)
+        secondaryPv?.removeAfter(job)
     }
 
     val noMatchesException = FriendlyException(

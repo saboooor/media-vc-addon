@@ -1,11 +1,15 @@
 package su.plo.voice.discs
 
+import ca.saboor.discs.audio.VoiceSourceSetup
 import ca.saboor.discs.bridge.VoiceBridgeCompat
-import ca.saboor.discs.svc.SvcDiscsPlugin
+import ca.saboor.discs.svc.VoiceChatOutput
 import ca.saboor.discs.utils.extend.cleanTrackName
 import ca.saboor.discs.utils.extend.suspendSyncFor
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.job
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
@@ -40,7 +44,7 @@ class GoatHornManager : PluginKoinComponent {
     private val audioPlayerManager: PlasmoAudioPlayerManager by getter()
     private val debugLogger: DebugLogger by getter()
     private val sourceLine: ServerSourceLine? by getterOrNull()
-    private val svcPlugin: SvcDiscsPlugin? by getterOrNull()
+    private val svcPlugin: VoiceChatOutput? by getterOrNull()
 
     private val jobByPlayer: MutableMap<Player, Job> = ConcurrentHashMap()
 
@@ -49,28 +53,30 @@ class GoatHornManager : PluginKoinComponent {
         return maxDurationSeconds <= 0 || ((track.info.length / 1000) <= maxDurationSeconds) && !track.info.isStream
     }
 
-    fun playTrack(
+    @Synchronized fun playTrack(
         player: Player,
         item: ItemStack
     ) {
         val identifier = item.identifier() ?: return
 
-        scope.launch {
-            cancelTrack(player, HornReplaceCause())?.join()
-            jobByPlayer[player] = startJob(player, identifier, item)
-        }
-        Unit
+        val previous = cancelTrack(player, HornReplaceCause())
+        val playback = startJob(player, identifier, item, previous)
+        jobByPlayer[player] = playback
+        playback.invokeOnCompletion { jobByPlayer.remove(player, playback) }
+        playback.start()
     }
 
-    fun cancelTrack(player: Player, cause: HornCancellationCause): Job? =
+    @Synchronized fun cancelTrack(player: Player, cause: HornCancellationCause): Job? =
         jobByPlayer.remove(player)
             ?.also { it.cancel(cause) }
 
     private fun startJob(
         player: Player,
         identifier: String,
-        item: ItemStack
-    ): Job = scope.launch {
+        item: ItemStack,
+        previous: Job?
+    ): Job = scope.launch(start = CoroutineStart.LAZY) {
+        previous?.join()
         val isPvPlayer = (svcPlugin?.hasClient(player.uniqueId) != true && VoiceBridgeCompat.isPlayerListeningOnPv(player.uniqueId, voiceServer))
         val voicePlayer = if (isPvPlayer) voiceServer?.let { player.asVoicePlayer(it) } else null
 
@@ -85,6 +91,8 @@ class GoatHornManager : PluginKoinComponent {
 
         val track = try {
             audioPlayerManager.getTrack(identifier).await()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             val errorMsg = e.message ?: "Unexpected error"
             if (voicePlayer != null) {
@@ -127,8 +135,9 @@ class GoatHornManager : PluginKoinComponent {
 
         val distance = config.goatHorn.distance
 
+        val sources = VoiceSourceSetup(coroutineContext.job)
         val pvSource = if (voicePlayer != null && sourceLine != null) {
-            sourceLine?.createPlayerSource(voicePlayer, !config.monoSources)?.apply {
+            sourceLine?.createPlayerSource(voicePlayer, !config.monoSources)?.also(sources::register)?.apply {
                 setName(trackName)
                 if (filters.isNotEmpty()) {
                     removeFilter(filters.first()) // the first filter is always the "self" filter
@@ -136,11 +145,7 @@ class GoatHornManager : PluginKoinComponent {
             }
         } else null
 
-        val svcChannel = svcPlugin?.createEntityChannel(player, distance.toFloat())?.apply {
-            setFilter { sp ->
-                svcPlugin?.hasClient(sp.uuid) == true
-            }
-        }
+        val svcChannel = svcPlugin?.createEntityChannel(player, distance.toFloat())
 
         val actionbarMessage = McTextComponent.translatable(
             "pv.addon.discs.actionbar.playing", trackName
@@ -172,6 +177,7 @@ class GoatHornManager : PluginKoinComponent {
             distance = distance,
             svcChannel = svcChannel
         )
+        sources.handOff()
         try {
             job.join()
         } catch (e: HornCancellationCause) {
@@ -182,9 +188,6 @@ class GoatHornManager : PluginKoinComponent {
                 debugLogger.log("Track \"$trackName\" on $player ended")
 
                 job.cancelAndJoin()
-                pvSource?.remove()
-
-                jobByPlayer.remove(player)
             }
         }
     }
