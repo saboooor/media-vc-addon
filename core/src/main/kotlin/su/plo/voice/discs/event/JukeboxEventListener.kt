@@ -286,9 +286,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                 pendingLoopResumes.remove(block)
                 if (!jukeboxHelper.isPlaylistMode(block)) block.asJukebox()?.stopPlaying()
                 val sm = screenManager ?: return@also
-                sm.getScreenForJukebox(block)?.let { screen ->
-                    sm.unlinkJukebox(screen.name)
-                }
+                sm.detachJukebox(block)
             }
             ?.let { jobByBlock.remove(it) }
             ?.cancel(DiscEjectCause())
@@ -303,9 +301,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             .filter { it.isJukebox() }
             .forEach { block ->
                 pendingLoopResumes.remove(block)
-                sm?.getScreenForJukebox(block)?.let { screen ->
-                    sm.unlinkJukebox(screen.name)
-                }
+                sm?.detachJukebox(block)
                 jobByBlock.remove(block)?.cancel(DiscEjectCause())
             }
     }
@@ -317,9 +313,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             .filter { it.isJukebox() }
             .forEach { block ->
                 pendingLoopResumes.remove(block)
-                sm?.getScreenForJukebox(block)?.let { screen ->
-                    sm.unlinkJukebox(screen.name)
-                }
+                sm?.detachJukebox(block)
                 jobByBlock.remove(block)?.cancel(DiscEjectCause())
             }
     }

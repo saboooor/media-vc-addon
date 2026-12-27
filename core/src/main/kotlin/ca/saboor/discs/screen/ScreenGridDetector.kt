@@ -1,11 +1,12 @@
 package ca.saboor.discs.screen
 
-import java.util.UUID
 import org.bukkit.Location
 import org.bukkit.block.BlockFace
 import org.bukkit.entity.ItemFrame
 
 object ScreenGridDetector {
+
+    private data class Cell(val x: Int, val y: Int, val z: Int)
 
     data class DetectionResult(
         val columns: Int,
@@ -28,13 +29,14 @@ object ScreenGridDetector {
             throw DetectionException("Both corner item frames must face the same direction (found $facing and ${corner2.facing}).")
         }
 
-        val b1x = corner1.location.blockX
-        val b1y = corner1.location.blockY
-        val b1z = corner1.location.blockZ
-
-        val b2x = corner2.location.blockX
-        val b2y = corner2.location.blockY
-        val b2z = corner2.location.blockZ
+        val first = corner1.location
+        val second = corner2.location
+        val b1x = first.blockX
+        val b1y = first.blockY
+        val b1z = first.blockZ
+        val b2x = second.blockX
+        val b2y = second.blockY
+        val b2z = second.blockZ
 
         val minX = minOf(b1x, b2x)
         val maxX = maxOf(b1x, b2x)
@@ -45,17 +47,17 @@ object ScreenGridDetector {
 
         when (facing) {
             BlockFace.NORTH, BlockFace.SOUTH -> {
-                if (kotlin.math.abs(b1z - b2z) > 1) {
+                if (b1z != b2z) {
                     throw DetectionException("Wall item frames facing $facing must be on the same wall plane (Z mismatch).")
                 }
             }
             BlockFace.EAST, BlockFace.WEST -> {
-                if (kotlin.math.abs(b1x - b2x) > 1) {
+                if (b1x != b2x) {
                     throw DetectionException("Wall item frames facing $facing must be on the same wall plane (X mismatch).")
                 }
             }
             BlockFace.UP, BlockFace.DOWN -> {
-                if (kotlin.math.abs(b1y - b2y) > 1) {
+                if (b1y != b2y) {
                     throw DetectionException("Horizontal item frames facing $facing must be on the same level (Y mismatch).")
                 }
             }
@@ -95,13 +97,20 @@ object ScreenGridDetector {
             (minZ + maxZ) / 2.0 + 0.5
         )
 
-        val radiusX = (maxX - minX + 2).toDouble()
-        val radiusY = (maxY - minY + 2).toDouble()
-        val radiusZ = (maxZ - minZ + 2).toDouble()
-
-        val candidateFrames = corner1.world.getNearbyEntities(centerLocation, radiusX, radiusY, radiusZ)
-            .filterIsInstance<ItemFrame>()
-            .filter { it.facing == facing }
+        // The API takes half-extents. Index actual occupied blocks once, since a nearby
+        // frame cannot fill a gap in the selected plane or serve two tiles.
+        val candidates = HashMap<Cell, ItemFrame>(columns * rows)
+        val entities = corner1.world.getNearbyEntities(centerLocation,
+            (maxX - minX + 1) / 2.0, (maxY - minY + 1) / 2.0, (maxZ - minZ + 1) / 2.0)
+        for (frame in entities) {
+            if (frame !is ItemFrame || frame.facing != facing) continue
+            val location = frame.location
+            val cell = Cell(location.blockX, location.blockY, location.blockZ)
+            if (cell.x !in minX..maxX || cell.y !in minY..maxY || cell.z !in minZ..maxZ) continue
+            if (candidates.put(cell, frame) != null) {
+                throw DetectionException("Multiple item frames at block ${cell.x}, ${cell.y}, ${cell.z}.")
+            }
+        }
 
         val grid = ArrayList<List<ItemFrame>>(rows)
 
@@ -141,22 +150,7 @@ object ScreenGridDetector {
                     else -> throw DetectionException("Unsupported facing: $facing")
                 }
 
-                val frame = candidateFrames.firstOrNull {
-                    it.location.blockX == targetBlockX && it.location.blockY == targetBlockY && it.location.blockZ == targetBlockZ
-                } ?: candidateFrames.minByOrNull {
-                    val loc = it.location
-                    val dx = loc.x - (targetBlockX + 0.5)
-                    val dy = loc.y - (targetBlockY + 0.5)
-                    val dz = loc.z - (targetBlockZ + 0.5)
-                    dx * dx + dy * dy + dz * dz
-                }?.takeIf {
-                    val loc = it.location
-                    val dx = loc.x - (targetBlockX + 0.5)
-                    val dy = loc.y - (targetBlockY + 0.5)
-                    val dz = loc.z - (targetBlockZ + 0.5)
-                    (dx * dx + dy * dy + dz * dz) < 0.75
-                }
-
+                val frame = candidates[Cell(targetBlockX, targetBlockY, targetBlockZ)]
                 if (frame == null) {
                     throw DetectionException("Missing item frame at column ${c + 1}, row ${r + 1} (expected around block $targetBlockX, $targetBlockY, $targetBlockZ).")
                 }

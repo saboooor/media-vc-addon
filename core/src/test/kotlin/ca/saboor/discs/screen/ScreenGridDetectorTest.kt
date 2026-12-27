@@ -4,34 +4,49 @@ import java.lang.reflect.Proxy
 import java.util.UUID
 import org.bukkit.Location
 import org.bukkit.World
-import org.bukkit.block.Block
 import org.bukkit.block.BlockFace
-import org.bukkit.entity.Entity
 import org.bukkit.entity.ItemFrame
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class ScreenGridDetectorTest {
+    @Test fun `a full wall reads each candidate location once plus the selected corners`() {
+        val frames = mutableListOf<ItemFrame>()
+        val world = mockWorld("wall") { frames }
+        var reads = 0
+        for (x in -16..15) for (y in 64..95)
+            frames += mockItemFrame(x, y, -9, BlockFace.SOUTH, world) { reads++ }
+        val grid = ScreenGridDetector.detectGrid(frames.first(), frames.last())
+        assertEquals(1024, grid.orderedFrames.flatten().toSet().size)
+        assertEquals(1026, reads)
+    }
 
-    private fun mockBlock(x: Int, y: Int, z: Int, world: World): Block {
-        return proxy(Block::class.java) { name, _ ->
-            when (name) {
-                "getX" -> x
-                "getY" -> y
-                "getZ" -> z
-                "getWorld" -> world
-                else -> null
-            }
+    @Test fun `a corner on a parallel wall cannot select a different frame in its place`() {
+        val frames = mutableListOf<ItemFrame>()
+        val world = mockWorld("wall") { frames }
+        frames += mockItemFrame(0, 64, 0, BlockFace.SOUTH, world)
+        frames += mockItemFrame(1, 64, 0, BlockFace.SOUTH, world)
+        frames += mockItemFrame(1, 64, 1, BlockFace.SOUTH, world)
+        assertThrows(ScreenGridDetector.DetectionException::class.java) {
+            ScreenGridDetector.detectGrid(frames.first(), frames.last())
         }
     }
 
-    private fun mockItemFrame(x: Int, y: Int, z: Int, facing: BlockFace, world: World): ItemFrame {
-        val block = mockBlock(x, y, z, world)
+    @Test fun `a second frame in the same tile is ambiguous`() {
+        val frames = mutableListOf<ItemFrame>()
+        val world = mockWorld("wall") { frames }
+        repeat(2) { frames += mockItemFrame(0, 64, 0, BlockFace.EAST, world) }
+        assertThrows(ScreenGridDetector.DetectionException::class.java) {
+            ScreenGridDetector.detectGrid(frames.first(), frames.last())
+        }
+    }
+
+    private fun mockItemFrame(x: Int, y: Int, z: Int, facing: BlockFace, world: World, onRead: () -> Unit = {}): ItemFrame {
         val loc = Location(world, x + 0.5, y + 0.5, z + 0.5)
         val uuid = UUID.nameUUIDFromBytes("$x:$y:$z".toByteArray())
         return proxy(ItemFrame::class.java) { name, _ ->
             when (name) {
-                "getLocation" -> loc
+                "getLocation" -> { onRead(); loc }
                 "getWorld" -> world
                 "getFacing" -> facing
                 "getUniqueId" -> uuid
@@ -64,10 +79,8 @@ class ScreenGridDetectorTest {
 
     @Test
     fun `detects 3x2 south facing screen in correct order`() {
-        var worldRef: World? = null
         val allFrames = mutableListOf<ItemFrame>()
         val world = mockWorld("world") { allFrames }
-        worldRef = world
 
         // Build 3 columns (x: 10..12) and 2 rows (y: 64..65) at z=5 facing SOUTH
         for (x in 10..12) {

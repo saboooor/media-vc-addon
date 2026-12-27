@@ -59,7 +59,7 @@ Chest queues:
 
 `/disc screen link <name>` – Link an existing screen to the jukebox you are looking at.
 
-`/disc screen unlink <name>` – Unlink a screen from its jukebox.
+`/disc screen unlink <name>` – Disconnect the jukebox and keep the wall, maps and screen settings. Reconnect with `/disc screen link <name>` or select the same two corners.
 
 `/disc screen play <name> <url>` – Manually stream a video URL to a screen using server-side FFmpeg.
 
@@ -67,7 +67,7 @@ Chest queues:
 
 `/disc screen clear [name]` – Clear an item frame screen to black.
 
-`/disc screen delete <name>` – Delete a screen configuration.
+`/disc screen delete <name>` – Remove the screen, clear its maps from the frames and release the frames.
 
 `/disc screen cancel` – Cancel an active screen selection.
 
