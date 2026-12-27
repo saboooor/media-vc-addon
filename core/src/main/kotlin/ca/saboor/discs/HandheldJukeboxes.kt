@@ -40,8 +40,6 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
     companion object {
         const val MAX_DISCS = 18
         private val DEVICE_ID_REGEX = Regex("\"id\"\\s*:\\s*\"([^\"]+)\"")
-        private val LOW_PASS_VALUES = listOf(0.0, 12000.0, 6000.0, 3000.0, 1500.0, 750.0)
-        private val HIGH_PASS_VALUES = listOf(0.0, 80.0, 150.0, 300.0, 600.0, 1200.0)
         private val SEEK_OPTIONS = listOf(15 to "15s", 30 to "30s", 60 to "1m", 300 to "5m")
     }
     private val plugin: JavaPlugin by inject()
@@ -391,44 +389,13 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                 page = "seek"
             }
             action.startsWith("fx_") -> {
-                device.effects = changeEffects(device.effects, action)
+                device.effects = PlaybackEffectActions.apply(device.effects, action) ?: return
                 controls?.applyFilterConfig(device.effects)
                 page = if (action.startsWith("fx_set_eq_")) "fx_eq_menu" else "effects_menu"
             }
         }
         write(item, device)
         later(player) { showControls(player, device, page) }
-    }
-
-    private fun changeEffects(cur: ca.saboor.discs.audio.AudioFilterConfig, action: String): ca.saboor.discs.audio.AudioFilterConfig {
-        if (action.startsWith("fx_set_eq_")) {
-            val preset = ca.saboor.discs.audio.EqPreset.fromId(action.removePrefix("fx_set_eq_")) ?: return cur
-            return cur.copy(eqPreset = preset.id, bands = null)
-        }
-        return when (action) {
-            "fx_clear" -> ca.saboor.discs.audio.AudioFilterConfig()
-            "fx_toggle_8d" -> cur.copy(rotation = !cur.rotation)
-            "fx_toggle_echo" -> cur.copy(echo = !cur.echo)
-            "fx_toggle_underwater" -> cur.copy(underwater = !cur.underwater)
-            "fx_toggle_tremolo" -> cur.copy(tremolo = !cur.tremolo)
-            "fx_toggle_vibrato" -> cur.copy(vibrato = !cur.vibrato)
-            "fx_toggle_nightcore" -> cur.copy(speed = if (cur.speed == 1.25) 1.0 else 1.25)
-            "fx_toggle_vaporwave" -> cur.copy(speed = if (cur.speed == 0.8) 1.0 else 0.8)
-            "fx_tempo_down" -> cur.copy(tempo = (cur.tempo - 0.05).coerceIn(0.5, 2.0))
-            "fx_tempo_up" -> cur.copy(tempo = (cur.tempo + 0.05).coerceIn(0.5, 2.0))
-            "fx_pitch_down" -> cur.copy(pitchSemitones = (cur.pitchSemitones - 1.0).coerceIn(-12.0, 12.0))
-            "fx_pitch_up" -> cur.copy(pitchSemitones = (cur.pitchSemitones + 1.0).coerceIn(-12.0, 12.0))
-            "fx_timescale_reset" -> cur.copy(tempo = 1.0, pitchSemitones = 0.0)
-            "fx_lowpass", "fx_highpass" -> {
-                val low = action == "fx_lowpass"
-                val values = if (low) LOW_PASS_VALUES else HIGH_PASS_VALUES
-                val current = if (low) cur.lowPassHz else cur.highPassHz
-                val idx = values.indexOf(current)
-                val next = values[if (idx >= 0) (idx + 1) % values.size else 0]
-                if (low) cur.copy(lowPassHz = next) else cur.copy(highPassHz = next)
-            }
-            else -> cur
-        }
     }
 
     private fun showControls(player: Player, device: Device, menu: String = "refresh") {

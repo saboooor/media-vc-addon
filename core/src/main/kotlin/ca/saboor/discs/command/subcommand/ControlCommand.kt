@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.PlaybackDialogView
+import ca.saboor.discs.PlaybackEffectActions
 import ca.saboor.discs.dialog.PaperPlaybackDialog
 import ca.saboor.discs.event.JukeboxBassLamps
 import ca.saboor.discs.event.JukeboxProgressDisplay
@@ -759,80 +760,8 @@ class ControlCommand(
                 return
             }
             "audio_menu", "crossfade" -> { show(player, session.block, crossfade = true); return }
-            "fx_lowpass", "fx_highpass" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                val low = arguments[2] == "fx_lowpass"
-                val values = if (low) listOf(0.0, 12000.0, 6000.0, 3000.0, 1500.0, 750.0) else listOf(0.0, 80.0, 150.0, 300.0, 600.0, 1200.0)
-                val current = if (low) cur.lowPassHz else cur.highPassHz
-                val next = values[(values.indexOf(current) + 1).coerceAtLeast(0) % values.size]
-                jukeboxes.setFilterConfig(session.block, if (low) cur.copy(lowPassHz = next) else cur.copy(highPassHz = next))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
             "effects_menu" -> { show(player, session.block, effectsMenu = true); return }
             "fx_eq_menu" -> { show(player, session.block, eqMenu = true); return }
-            "fx_clear" -> {
-                jukeboxes.setFilterConfig(session.block, ca.saboor.discs.audio.AudioFilterConfig())
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_8d" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                jukeboxes.setFilterConfig(session.block, cur.copy(rotation = !cur.rotation))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_echo" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                jukeboxes.setFilterConfig(session.block, cur.copy(echo = !cur.echo))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_underwater" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                jukeboxes.setFilterConfig(session.block, cur.copy(underwater = !cur.underwater))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_tremolo" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                jukeboxes.setFilterConfig(session.block, cur.copy(tremolo = !cur.tremolo))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_vibrato" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                jukeboxes.setFilterConfig(session.block, cur.copy(vibrato = !cur.vibrato))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_tempo_down", "fx_tempo_up", "fx_pitch_down", "fx_pitch_up", "fx_timescale_reset" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                val next = when (arguments[2]) {
-                    "fx_tempo_down" -> cur.copy(tempo = (cur.tempo - 0.05).coerceIn(0.5, 2.0))
-                    "fx_tempo_up" -> cur.copy(tempo = (cur.tempo + 0.05).coerceIn(0.5, 2.0))
-                    "fx_pitch_down" -> cur.copy(pitchSemitones = (cur.pitchSemitones - 1.0).coerceIn(-12.0, 12.0))
-                    "fx_pitch_up" -> cur.copy(pitchSemitones = (cur.pitchSemitones + 1.0).coerceIn(-12.0, 12.0))
-                    else -> cur.copy(tempo = 1.0, pitchSemitones = 0.0)
-                }
-                jukeboxes.setFilterConfig(session.block, next)
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_nightcore" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                val next = if (cur.speed == 1.25) 1.0 else 1.25
-                jukeboxes.setFilterConfig(session.block, cur.copy(speed = next))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
-            "fx_toggle_vaporwave" -> {
-                val cur = jukeboxes.filterConfig(session.block)
-                val next = if (cur.speed == 0.8) 1.0 else 0.8
-                jukeboxes.setFilterConfig(session.block, cur.copy(speed = next))
-                show(player, session.block, effectsMenu = true)
-                return
-            }
             "fadeless" -> playlists.changeCrossfade(session.block, -1)
             "fademore" -> playlists.changeCrossfade(session.block, 1)
             "fadetoggle" -> playlists.toggleCrossfade(session.block)
@@ -945,12 +874,12 @@ class ControlCommand(
                     sm.selectSubtitle(screen, index)
                     show(player, session.block, subtitlesMenu = true); return
                 }
-                if (arguments[2].startsWith("fx_set_eq_")) {
-                    val presetId = arguments[2].removePrefix("fx_set_eq_")
-                    val cur = jukeboxes.filterConfig(session.block)
-                    val next = if (presetId == "flat") cur.copy(eqPreset = null, bands = null) else cur.copy(eqPreset = presetId, bands = null)
+                if (arguments[2].startsWith("fx_")) {
+                    val action = arguments[2]
+                    val next = PlaybackEffectActions.apply(jukeboxes.filterConfig(session.block), action) ?: return
                     jukeboxes.setFilterConfig(session.block, next)
-                    show(player, session.block, eqMenu = true)
+                    val equalizer = action.startsWith("fx_set_eq_")
+                    show(player, session.block, effectsMenu = !equalizer, eqMenu = equalizer)
                     return
                 }
                 val index = arguments[2].takeIf { it.startsWith("queue") }?.removePrefix("queue")?.toIntOrNull() ?: return
