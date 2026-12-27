@@ -20,8 +20,6 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.event.ClickEvent
 import net.kyori.adventure.text.format.NamedTextColor
@@ -74,9 +72,7 @@ class VideoPlayer(
     @Volatile
     private var process: Process? = null
 
-    @Volatile
-    var isPlaying = false
-        private set
+    val isPlaying: Boolean get() = playback.isPlaying
 
     @Volatile
     var isPaused = false
@@ -92,8 +88,14 @@ class VideoPlayer(
     private var isCurrentlyImage = false
 
     private val stopped = AtomicBoolean(false)
-    @Volatile private var playbackJob: Job? = null
-    private val playbackMutex = Mutex()
+    private val playback = VideoPlaybackJobs(
+        coroutineScope + Dispatchers.IO,
+        interrupt = {
+            closeH264()
+            process?.destroyForcibly()
+        },
+        onCompletion = { if (!stopped.get()) onCompletion?.invoke() }
+    )
 
     private val totalWidth = screen.totalWidthPixels
     private val totalHeight = screen.totalHeightPixels
@@ -173,46 +175,24 @@ class VideoPlayer(
 
     private fun restartPlayback(positionMs: Long) {
         displayedPositionMs = positionMs.coerceAtLeast(0)
-        coroutineScope.launch(Dispatchers.IO) {
-            playbackMutex.withLock {
-                closeH264()
-                h264Failed = false
-                val previous = playbackJob
-                playbackJob = null
-                previous?.cancel()
-                process?.destroyForcibly() // Unblock a pending raw-frame read before joining.
-                previous?.join()
-                if (stopped.get()) return@withLock
-                isPlaying = true
-                isCurrentlyImage = false
-                val next = coroutineScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-                    try {
-                        var resumePositionMs = positionMs.coerceAtLeast(0)
-                        val recovery = VideoRecoveryPolicy()
-                        while (currentCoroutineContext().isActive && !stopped.get()) {
-                            try {
-                                runPlayback(resumePositionMs)
-                                break
-                            } catch (e: StalledPlayback) {
-                                resumePositionMs = playbackPositionMs?.invoke()?.coerceAtLeast(0) ?: e.positionMs
-                                if (!recovery.allow(e.decodedDurationMs)) {
-                                    logger.error("Video for screen '${screen.name}' repeatedly failed to advance; stopping playback")
-                                    break
-                                }
-                                logger.warn("Restarting interrupted video for screen '${screen.name}' at ${resumePositionMs}ms (${e.message}; attempt ${recovery.attempts}/3)")
-                                delay(500L)
-                            }
-                        }
-                    } finally {
-                        if (playbackJob === currentCoroutineContext()[Job]) {
-                            playbackJob = null
-                            isPlaying = false
-                            if (!stopped.get()) onCompletion?.invoke()
-                        }
+        playback.restart {
+            h264Failed = false
+            isCurrentlyImage = false
+            var resumePositionMs = positionMs.coerceAtLeast(0)
+            val recovery = VideoRecoveryPolicy()
+            while (currentCoroutineContext().isActive && !stopped.get()) {
+                try {
+                    runPlayback(resumePositionMs)
+                    break
+                } catch (e: StalledPlayback) {
+                    resumePositionMs = playbackPositionMs?.invoke()?.coerceAtLeast(0) ?: e.positionMs
+                    if (!recovery.allow(e.decodedDurationMs)) {
+                        logger.error("Video for screen '${screen.name}' repeatedly failed to advance; stopping playback")
+                        break
                     }
+                    logger.warn("Restarting interrupted video for screen '${screen.name}' at ${resumePositionMs}ms (${e.message}; attempt ${recovery.attempts}/3)")
+                    delay(500L)
                 }
-                playbackJob = next
-                if (stopped.get()) next.cancel() else next.start()
             }
         }
     }
@@ -1029,21 +1009,9 @@ class VideoPlayer(
 
     fun stop() {
         if (stopped.compareAndSet(false, true)) {
-            isPlaying = false
-            cleanup()
+            playback.stop()
             clearScreen()
         }
-    }
-
-    private fun cleanup() {
-        closeH264()
-        isPlaying = false
-        playbackJob?.cancel()
-        process?.let {
-            it.destroyForcibly()
-            process = null
-        }
-
     }
 
     private fun readFully(input: InputStream, buffer: ByteArray): Boolean {
