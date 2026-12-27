@@ -1,6 +1,7 @@
 package ca.saboor.discs
 
 import ca.saboor.discs.bridge.VoiceBridgeCompat
+import ca.saboor.discs.settings.JukeboxPayload
 import ca.saboor.discs.svc.SvcDiscsPlugin
 import ca.saboor.discs.utils.extend.suspendSyncFor
 import com.google.gson.Gson
@@ -48,7 +49,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
     private val voiceServer: PlasmoVoiceServer? by getterOrNull()
     private val sourceLine: ServerSourceLine? by getterOrNull()
     private val svc: SvcDiscsPlugin? by getterOrNull()
-    private val key = NamespacedKey.fromString("vc-addon-discs:handheld_jukebox")!!
+    private val payload = JukeboxPayload(NamespacedKey.fromString("vc-addon-discs:handheld_jukebox")!!)
     private val idKey = NamespacedKey.fromString("vc-addon-discs:handheld_jukebox_id")!!
     private val bundleMaterial = Material.matchMaterial("BUNDLE")
     private val gson = Gson()
@@ -115,7 +116,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
         write(result, Device())
         // Identity is assigned on first use, so separate crafts never share a device ID.
         result.editMeta {
-            it.persistentDataContainer.set(key, PersistentDataType.STRING, "new")
+            payload.write(it.persistentDataContainer, "new")
             it.persistentDataContainer.remove(idKey)
         }
         val recipeKey = NamespacedKey(plugin, "handheld_jukebox")
@@ -139,19 +140,19 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
     }
 
     private fun marked(item: ItemStack?): Boolean = item?.itemMeta?.persistentDataContainer
-        ?.has(key, PersistentDataType.STRING) == true
+        ?.let(payload::contains) == true
 
     private fun deviceId(item: ItemStack): String? {
         val meta = item.itemMeta ?: return null
         meta.persistentDataContainer.get(idKey, PersistentDataType.STRING)?.let { return it }
-        val json = meta.persistentDataContainer.get(key, PersistentDataType.STRING) ?: return null
+        val json = payload.read(meta.persistentDataContainer) ?: return null
         if (json == "new") return null
         DEVICE_ID_REGEX.find(json)?.groupValues?.get(1)?.let { return it }
         return read(item)?.id
     }
 
     private fun read(item: ItemStack): Device? {
-        val json = item.itemMeta?.persistentDataContainer?.get(key, PersistentDataType.STRING) ?: return null
+        val json = item.itemMeta?.persistentDataContainer?.let(payload::read) ?: return null
         return try {
             if (json == "new") Device() else gson.fromJson(json, Device::class.java).also {
                 UUID.fromString(it.id)
@@ -163,7 +164,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
 
     private fun write(item: ItemStack, device: Device) {
         item.editMeta { meta ->
-            meta.persistentDataContainer.set(key, PersistentDataType.STRING, gson.toJson(device))
+            payload.write(meta.persistentDataContainer, gson.toJson(device))
             meta.persistentDataContainer.set(idKey, PersistentDataType.STRING, device.id)
             meta.displayName(Component.text("Handheld Jukebox", NamedTextColor.GOLD))
             meta.lore(listOf(Component.text("Right-click to open your music queue.", NamedTextColor.GRAY),

@@ -256,6 +256,8 @@ Mining a jukebox saves its volume, loop/shuffle toggles, stereo channel assignme
 
 Creative-mode breaks also drop a jukebox carrying its saved settings. Placed jukeboxes also save settings on chunk unload and plugin shutdown and restore them when loaded. Breaking clears the old location's settings. Lamp links reconnect only to available lamps in the same world within 32 blocks, and screen links reconnect only when the original screen exists and has not been linked elsewhere. Lamps and screen frames themselves stay where they were built. Cancelled breaks and placements do not transfer settings.
 
+Large light setups and handheld queues with detailed disc metadata can exceed Minecraft’s 65,535-byte limit for a single saved string. The plugin reads existing saves and switches to byte storage only when needed. Update the plugin on the destination server before transferring oversized items there.
+
 ### Moving holograms in the world
 
 Hold a **stick**, look at a jukebox or its chest within six blocks, and run `/disc hologram` (or `/disc hologram edit`). A preview appears even when no music is playing.
