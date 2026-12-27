@@ -169,12 +169,12 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
     private suspend fun songEdges(track: AudioTrack): ca.saboor.discs.audio.SongEdges? {
         if (!canScanSongEdges(track)) return null
         val key = track.identifier to track.duration
-        return edgeCache.loadLimited(key, probeSlots) { scanSongEdges(track) }
+        return edgeCache.loadLimited(key, probeSlots) { scanSongEdges(track, key.second) }
     }
 
-    private suspend fun scanSongEdges(track: AudioTrack): ca.saboor.discs.audio.SongEdges? {
+    private suspend fun scanSongEdges(track: AudioTrack, duration: Long): ca.saboor.discs.audio.SongEdges? {
         val probe = stereoPlayerManager.createPlayer()
-        val scan = ca.saboor.discs.audio.EdgeSilenceScan(track.duration)
+        val scan = ca.saboor.discs.audio.EdgeSilenceScan(duration)
         var tap: PlaybackSpectrumTap? = null
         try {
             probe.playTrack(track.makeClone())
@@ -186,7 +186,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                     val reader = tap ?: PlaybackSpectrumTap(frame.format).also { tap = it }
                     scan.head(frame.timecode, reader.accept(frame.data, null))
                 }
-                probe.playingTrack?.position = (track.duration - scan.limitMs).coerceAtLeast(0L)
+                probe.playingTrack?.position = (duration - scan.limitMs).coerceAtLeast(0L)
                 tap?.close(); tap = null
                 while (probe.playingTrack != null) {
                     currentCoroutineContext().ensureActive()
@@ -256,8 +256,9 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
         })
         if (controls != null) track.userData = controls
         try {
+            val duration = track.duration
             player.playTrack(track)
-            controls?.attach(player, pcmChannel)
+            controls?.attach(player, pcmChannel, duration)
             return player
         } catch (e: Exception) {
             controls?.detach(player)
@@ -326,7 +327,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                     val edges = edgeCache.load(key) {
                         // Background trimming is optional. Do not queue stale work behind preloads.
                         if (!probeSlots.tryAcquire()) return@load null
-                        try { scanSongEdges(track) } finally { probeSlots.release() }
+                        try { scanSongEdges(track, key.second) } finally { probeSlots.release() }
                     }
                     edgeUpdates = launch { edges.await()?.let { controls.setSongEnd(it.endMs) } }
                 }
@@ -337,7 +338,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                 if (!controls.isStream && controls.duration > 0 && controls.position >= controls.duration) break
                 if (controls.paused) {
                     endStream()
-                    delay(5)
+                    controls.awaitResume()
                     nextFrameTime = System.nanoTime()
                     continue
                 }
