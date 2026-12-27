@@ -22,6 +22,9 @@ import su.plo.voice.discs.event.JukeboxEventListener
 class NearbyCommand(private val jukeboxes: JukeboxEventListener) : SubCommand() {
     override val name = "nearby"
     override val permissions = listOf("nearby" to PermissionDefault.OP)
+    // Keep page navigation stable while tracks change. A fresh search always rescans.
+    private class Results(val world: UUID, val x: Int, val y: Int, val z: Int, val radius: Int, val hits: List<Hit>)
+    private val pages = ConcurrentHashMap<UUID, Results>()
     private val searching = ConcurrentHashMap.newKeySet<UUID>()
     private data class Hit(val x: Int, val y: Int, val z: Int, val title: String, val state: String, val distanceSquared: Double)
 
@@ -42,25 +45,33 @@ class NearbyCommand(private val jukeboxes: JukeboxEventListener) : SubCommand() 
         if (arguments.size > 3 || radius == null || radius !in 1..256 || page == null || page < 1) {
             player.sendMessage(Component.text("Usage: /disc nearby [radius 1-256] [page] (default: 64 blocks)", NamedTextColor.RED)); return
         }
+        val origin = player.location
+        val world = player.world
+        if (arguments.size == 3) pages[player.uniqueId]?.let { cached ->
+            if (cached.radius == radius && cached.world == world.uid && cached.x == origin.blockX &&
+                cached.y == origin.blockY && cached.z == origin.blockZ) {
+                showPage(player, world.name, radius, page, cached.hits)
+                return
+            }
+        }
         if (!searching.add(player.uniqueId)) {
             player.sendMessage(Component.text("A nearby jukebox search is already running.", NamedTextColor.YELLOW)); return
         }
-        val origin = player.location.clone()
-        val world = player.world
         val query = NearbyJukeboxQuery(origin.x, origin.y, origin.z, radius)
-        // Snapshot loaded chunk handles only. Each tile read runs on that chunk's owning thread.
-        val chunks = world.loadedChunks.filter { it.x in query.minChunkX..query.maxChunkX && it.z in query.minChunkZ..query.maxChunkZ }
         player.sendMessage(Component.text("Searching loaded chunks within $radius blocks...", NamedTextColor.GRAY))
         scope.launch {
             try {
+                val chunks = query.loadedChunks(world::isChunkLoaded)
                 val hits = mutableListOf<Hit>()
                 // Bound scheduling work per batch so large radii do not flood the server scheduler.
                 for (batch in chunks.chunked(16)) {
                     ensureActive()
-                    hits += batch.map { chunk -> async {
-                        suspendSyncAt(Location(world, chunk.x * 16.0 + 8, origin.y, chunk.z * 16.0 + 8), voiceServer, plugin) {
-                            if (!world.isChunkLoaded(chunk.x, chunk.z)) return@suspendSyncAt emptyList<Hit>()
-                            chunk.tileEntities.filterIsInstance<Jukebox>().mapNotNull { jukebox ->
+                    hits += batch.map { (x, z) -> async {
+                        suspendSyncAt(Location(world, x * 16.0 + 8, origin.y, z * 16.0 + 8), voiceServer, plugin) {
+                            if (!world.isChunkLoaded(x, z)) return@suspendSyncAt emptyList<Hit>()
+                            val states = world.getChunkAt(x, z).getTileEntities({ it.type == org.bukkit.Material.JUKEBOX }, false)
+                            states.mapNotNull { tile ->
+                                val jukebox = tile as? Jukebox ?: return@mapNotNull null
                                 if (!query.contains(jukebox.x, jukebox.y, jukebox.z)) return@mapNotNull null
                                 val block = jukebox.block
                                 val controls = jukeboxes.controlsByBlock[block]?.takeIf { jukeboxes.isPlaying(block) }
@@ -76,27 +87,16 @@ class NearbyCommand(private val jukeboxes: JukeboxEventListener) : SubCommand() 
                 val ordered = hits.sortedWith(compareBy<Hit> { it.distanceSquared }.thenBy { it.x }.thenBy { it.y }.thenBy { it.z })
                 suspendSyncFor(player, voiceServer, plugin) {
                     if (!player.isOnline || !checkCanExecute(player)) return@suspendSyncFor
-                    if (ordered.isEmpty()) {
-                        player.sendMessage(Component.text("No playing jukeboxes found within $radius blocks in ${world.name} (loaded chunks only).", NamedTextColor.YELLOW))
-                        return@suspendSyncFor
-                    }
-                    val pages = (ordered.size + 9) / 10
-                    if (page > pages) {
-                        player.sendMessage(Component.text("Only $pages page(s) of nearby jukeboxes. Use /disc nearby $radius $pages.", NamedTextColor.YELLOW))
-                        return@suspendSyncFor
-                    }
-                    player.sendMessage(Component.text("${ordered.size} nearby jukebox(es) · ${world.name} · $radius blocks · Page $page/$pages", NamedTextColor.GOLD))
-                    for (hit in ordered.drop((page - 1) * 10).take(10)) {
-                        val coordinates = "${hit.x} ${hit.y} ${hit.z}"
-                        player.sendMessage(Component.text("• $coordinates", NamedTextColor.AQUA)
-                            .clickEvent(ClickEvent.copyToClipboard(coordinates))
-                            .hoverEvent(HoverEvent.showText(Component.text("Click to copy coordinates")))
-                            .append(Component.text(" · ${ceil(sqrt(hit.distanceSquared)).toInt()}m · ${hit.state} · ${hit.title}", NamedTextColor.GRAY)))
-                    }
-                    if (page < pages) player.sendMessage(Component.text("Next page →", NamedTextColor.YELLOW)
-                        .clickEvent(ClickEvent.runCommand("/disc nearby $radius ${page + 1}")))
-                    if (page > 1) player.sendMessage(Component.text("← Previous page", NamedTextColor.YELLOW)
-                        .clickEvent(ClickEvent.runCommand("/disc nearby $radius ${page - 1}")))
+                    if (ordered.size > 10) {
+                        val result = Results(world.uid, origin.blockX, origin.blockY, origin.blockZ, radius, ordered)
+                        pages[player.uniqueId] = result
+                        val id = player.uniqueId
+                        scope.launch {
+                            delay(30_000)
+                            pages.remove(id, result)
+                        }
+                    } else pages.remove(player.uniqueId)
+                    showPage(player, world.name, radius, page, ordered)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -106,5 +106,29 @@ class NearbyCommand(private val jukeboxes: JukeboxEventListener) : SubCommand() 
                 }
             } finally { searching.remove(player.uniqueId) }
         }
+    }
+
+    private fun showPage(player: Player, world: String, radius: Int, page: Int, ordered: List<Hit>) {
+        if (ordered.isEmpty()) {
+            player.sendMessage(Component.text("No playing jukeboxes found within $radius blocks in $world (loaded chunks only).", NamedTextColor.YELLOW))
+            return
+        }
+        val pages = (ordered.size + 9) / 10
+        if (page > pages) {
+            player.sendMessage(Component.text("Only $pages page(s) of nearby jukeboxes. Use /disc nearby $radius $pages.", NamedTextColor.YELLOW))
+            return
+        }
+        player.sendMessage(Component.text("${ordered.size} nearby jukebox(es) · $world · $radius blocks · Page $page/$pages", NamedTextColor.GOLD))
+        for (hit in ordered.subList((page - 1) * 10, minOf(page * 10, ordered.size))) {
+            val coordinates = "${hit.x} ${hit.y} ${hit.z}"
+            player.sendMessage(Component.text("• $coordinates", NamedTextColor.AQUA)
+                .clickEvent(ClickEvent.copyToClipboard(coordinates))
+                .hoverEvent(HoverEvent.showText(Component.text("Click to copy coordinates")))
+                .append(Component.text(" · ${ceil(sqrt(hit.distanceSquared)).toInt()}m · ${hit.state} · ${hit.title}", NamedTextColor.GRAY)))
+        }
+        if (page < pages) player.sendMessage(Component.text("Next page →", NamedTextColor.YELLOW)
+            .clickEvent(ClickEvent.runCommand("/disc nearby $radius ${page + 1}")))
+        if (page > 1) player.sendMessage(Component.text("← Previous page", NamedTextColor.YELLOW)
+            .clickEvent(ClickEvent.runCommand("/disc nearby $radius ${page - 1}")))
     }
 }

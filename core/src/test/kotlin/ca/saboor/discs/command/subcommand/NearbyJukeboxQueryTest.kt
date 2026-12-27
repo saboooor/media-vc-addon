@@ -4,6 +4,16 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class NearbyJukeboxQueryTest {
+    @Test fun `small searches only inspect nearby coordinates and skip unloaded chunks`() {
+        val checked = mutableSetOf<Pair<Int, Int>>()
+        val result = NearbyJukeboxQuery(0.5, 64.0, 0.5, 1).loadedChunks { x, z ->
+            checked.add(x to z)
+            x == -1 && z == 0
+        }
+        assertEquals(setOf(-1 to -1, -1 to 0, 0 to -1, 0 to 0), checked)
+        assertEquals(listOf(-1 to 0), result)
+    }
+
     @Test fun `hidden jukeboxes above and below the player are included within the sphere`() {
         val query = NearbyJukeboxQuery(0.5, 64.5, 0.5, 64)
         assertTrue(query.contains(0, 0, 0))
