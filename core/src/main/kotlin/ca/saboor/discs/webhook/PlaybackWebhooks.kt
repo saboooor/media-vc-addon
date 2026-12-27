@@ -1,6 +1,7 @@
 package ca.saboor.discs.webhook
 
 import ca.saboor.discs.audio.PlaybackFailure
+import ca.saboor.discs.utils.cleanPlaybackDetail
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import java.net.URI
@@ -107,11 +108,7 @@ class PlaybackWebhooks(
             addProperty("content", text.take(1900))
             add("allowed_mentions", JsonObject().apply { add("parse", JsonArray()) })
         }.toString()
-        fun clean(text: String): String = text
-            .replace(Regex("https?://[^\\s<>]+", RegexOption.IGNORE_CASE), "[URL redacted]")
-            .replace(Regex("(?i)Bearer\\s+[^\\s,;]+"), "Bearer [redacted]")
-            .replace(Regex("(?i)(access_token|refresh_token|id_token|client_secret|device_code|password|authorization|po_token|visitor_data|token)[\\\"']?\\s*[:=]\\s*(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;]+)"), "$1=[redacted]")
-            .replace(Regex("[\\r\\n\\t]+"), " ").take(800)
+        fun clean(text: String): String = cleanPlaybackDetail(text)
         fun isYoutube(identifier: String): Boolean = runCatching {
             val host = URI(identifier).host?.lowercase()
             host == "youtu.be" || host == "youtube.com" || host?.endsWith(".youtube.com") == true ||

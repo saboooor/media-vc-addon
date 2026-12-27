@@ -40,6 +40,33 @@ class VideoPlayerExitTest {
         assertTrue(VideoPlayer.shouldReportExit(1, cancelled = false, stopped = false))
     }
 
+    @Test fun `a nonstandard server hostname never exposes an image query or fragment`() {
+        val description = VideoPlayer.describeSource("https://media_server/art.jpg?signature=private#private")
+        assertFalse(description.contains("private"))
+        assertFalse(description.contains("signature"))
+    }
+
+    @Test fun `media paths cannot insert line breaks in diagnostic messages`() {
+        val description = VideoPlayer.describeSource("https://user:private@example.org/art%0Aimage.png?key=private")
+        assertFalse(description.contains("private"))
+        assertFalse(description.contains('\n'))
+    }
+
+    @Test fun `decoder diagnostics keep failure details but remove signed sources and proxy targets`() {
+        val details = VideoPlayer.ffmpegDiagnostics(listOf(
+            "Opening 'https://media.example/movie?sig=private'",
+            "GET http://127.0.0.1:9001/fetch-example?u=https%3A%2F%2Fexample.org%3Fkey%3Dprivate",
+            "HTTP error 403 Forbidden"
+        ), "https://media.example/movie?sig=private")
+        assertFalse(details.contains("private"))
+        assertFalse(details.contains("fetch-example"))
+        assertTrue(details.contains("403 Forbidden"))
+        assertEquals(3, details.lines().size)
+        assertEquals("(No stderr output)", VideoPlayer.ffmpegDiagnostics(emptyList(), ""))
+        assertEquals("Failed movie.mp4", VideoPlayer.ffmpegDiagnostics(listOf("Failed /private/path/movie.mp4"),
+            "/private/path/movie.mp4"))
+    }
+
     @Test fun `source diagnostics omit signed query parameters`() {
         assertEquals("https://example.com/videoplayback", VideoPlayer.describeSource(
             "https://example.com/videoplayback?ip=127.0.0.1&sig=secret#fragment"))
