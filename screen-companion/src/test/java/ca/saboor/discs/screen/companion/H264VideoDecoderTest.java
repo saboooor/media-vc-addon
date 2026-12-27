@@ -92,4 +92,32 @@ class H264VideoDecoderTest {
         assertEquals(10, decoder.poll().number()); assertEquals(11, decoder.poll().number());
         assertNull(decoder.poll());
     }
+
+    @Test void newestIndependentPictureReplacesUndecodedKeyframes() throws Exception {
+        var decoder = new H264VideoDecoder();
+        var key = frames().getFirst();
+        var latest = key;
+        for (int number = 0; number < 4; number++) {
+            latest = new FrameAssembler.Frame(key.anchor(), key.columns(), key.rows(), key.maps(), key.jpeg(),
+                    key.codec(), key.width(), key.height(), key.stream(), number, true);
+            decoder.offer(latest);
+        }
+        assertSame(latest, decoder.poll());
+        assertFalse(decoder.hasFrames());
+        assertNotNull(decoder.decode(latest));
+    }
+
+    @Test void keepDependenciesAfterTheMostRecentKeyframe() throws Exception {
+        var decoder = new H264VideoDecoder();
+        var encoded = frames();
+        decoder.offer(encoded.get(0));
+        decoder.offer(encoded.get(1));
+        decoder.offer(encoded.get(2));
+        for (int i = 0; i < 3; i++) {
+            var frame = decoder.poll();
+            assertSame(encoded.get(i), frame);
+            assertNotNull(decoder.decode(frame));
+        }
+        assertNull(decoder.poll());
+    }
 }

@@ -19,12 +19,14 @@ final class H264VideoDecoder {
     private int stream, number = -1;
     synchronized void offer(FrameAssembler.Frame frame) {
         boolean gap = receivedNumber >= 0 && (receivedStream != frame.stream() || frame.number() != receivedNumber + 1);
-        if (gap || queue.size() >= 4 || queuedBytes + frame.jpeg().length > 8 * 1024 * 1024) {
-            queue.clear(); queuedBytes = 0; waiting = true;
+        // An IDR can be decoded on its own, so waiting pictures would only add latency.
+        if (frame.keyframe() || gap || queue.size() >= 4 || queuedBytes + frame.jpeg().length > 8 * 1024 * 1024) {
+            queue.clear();
+            queuedBytes = 0;
+            waiting = !frame.keyframe();
         }
         receivedStream = frame.stream(); receivedNumber = frame.number();
-        if (waiting && !frame.keyframe()) return;
-        if (frame.keyframe()) waiting = false;
+        if (waiting) return;
         queue.add(frame); queuedBytes += frame.jpeg().length;
     }
     synchronized FrameAssembler.Frame poll() { var frame = queue.poll(); if (frame != null) queuedBytes -= frame.jpeg().length; return frame; }
