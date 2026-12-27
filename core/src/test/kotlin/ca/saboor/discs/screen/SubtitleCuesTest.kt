@@ -19,4 +19,22 @@ class SubtitleCuesTest {
         assertEquals("Two", cues.textAt(3000))
         assertEquals("", cues.textAt(4000))
     }
+
+    @Test fun `a long cue stays visible around nested and duplicate cues when seeking`() {
+        val cues = SubtitleCues.parse("""
+            00:01.000 --> 01:00.000
+            Long
+
+            00:02.000 --> 00:03.000
+            Short
+
+            00:02.500 --> 00:04.000
+            Short
+        """.trimIndent())
+        assertEquals("Long", cues.textAt(59_999))
+        assertEquals("Long\nShort", cues.textAt(2_750))
+        assertEquals("Long", cues.textAt(4_000))
+        assertEquals("", cues.textAt(60_000))
+        assertTrue(SubtitleCues.EMPTY.isEmpty)
+    }
 }

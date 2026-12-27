@@ -3,9 +3,29 @@ package ca.saboor.discs.screen
 /** Plain SRT/WebVTT captions. Lookup is stateless so backwards seeks work too. */
 class SubtitleCues private constructor(private val cues: List<Cue>) {
     data class Cue(val start: Long, val end: Long, val text: String)
-    fun textAt(positionMs: Long): String = cues.asSequence()
-        .takeWhile { it.start <= positionMs }.filter { positionMs < it.end }
-        .map { it.text }.distinct().joinToString("\n").take(1000)
+    val isEmpty get() = cues.isEmpty()
+    // Find the first cue whose prefix can still overlap, including nested captions.
+    private val latestEnd = LongArray(cues.size).also { ends ->
+        for (i in cues.indices) ends[i] = maxOf(cues[i].end, if (i == 0) 0L else ends[i - 1])
+    }
+    fun textAt(positionMs: Long): String {
+        var lo = 0
+        var hi = cues.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (latestEnd[mid] <= positionMs) lo = mid + 1 else hi = mid
+        }
+        if (lo == cues.size || cues[lo].start > positionMs) return ""
+        val first = cues[lo]
+        if (lo == cues.lastIndex || cues[lo + 1].start > positionMs) return first.text
+        val lines = linkedSetOf<String>()
+        for (i in lo until cues.size) {
+            val cue = cues[i]
+            if (cue.start > positionMs) break
+            if (positionMs < cue.end) lines.add(cue.text)
+        }
+        return lines.joinToString("\n").take(1000)
+    }
 
     companion object {
         val EMPTY = SubtitleCues(emptyList())

@@ -8,6 +8,9 @@ import com.google.gson.reflect.TypeToken
 import java.io.File
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -51,9 +54,14 @@ class ScreenManager : PluginKoinComponent {
     private val pendingFrameRestores = ConcurrentHashMap<UUID, Int>()
 
     private data class SubtitleState(val session: JellyfinClient.Session, val mediaId: String,
-        val tracks: List<JellyfinClient.SubtitleTrack>, val overlay: ScreenSubtitles, var request: Any = Any())
+        val tracks: List<JellyfinClient.SubtitleTrack>, val overlay: ScreenSubtitles, var download: Job? = null) {
+        fun stop(immediate: Boolean = false) {
+            download?.cancel()
+            overlay.stop(immediate)
+        }
+    }
     private val subtitleStates = ConcurrentHashMap<String, SubtitleState>()
-    private val playbacks = ScreenPlaybacks { subtitleStates.remove(it)?.overlay?.stop() }
+    private val playbacks = ScreenPlaybacks { subtitleStates.remove(it)?.stop() }
     private var shuttingDown = false
     private val selectionSessions = ConcurrentHashMap<UUID, ScreenSelectionSession>()
 
@@ -73,7 +81,7 @@ class ScreenManager : PluginKoinComponent {
     fun shutdown() {
         synchronized(playbackLock) {
             shuttingDown = true
-            subtitleStates.values.forEach { it.overlay.stop(immediate = true) }
+            subtitleStates.values.forEach { it.stop(immediate = true) }
             subtitleStates.clear()
             playbacks.shutdown()
         }
@@ -584,6 +592,7 @@ class ScreenManager : PluginKoinComponent {
                         catch (_: Exception) { plugin.slF4JLogger.warn("Could not list subtitles for screen '${screen.name}'."); emptyList() }
                     synchronized(playbackLock) {
                         if (shuttingDown || playbacks[lower] !== request) return@launch
+                        if (tracks.isEmpty()) return@synchronized
                         val overlay = ScreenSubtitles(screen, videoPlayer)
                         subtitleStates[lower] = SubtitleState(jellyfin.first.session, jellyfin.second.mediaId, tracks, overlay)
                         overlay.start()
@@ -700,20 +709,22 @@ class ScreenManager : PluginKoinComponent {
         val lower = screen.name.lowercase(Locale.ROOT)
         synchronized(playbackLock) {
             val state = subtitleStates[lower] ?: return
-            val request = Any().also { state.request = it }
+            state.download?.cancel()
             state.overlay.cues = SubtitleCues.EMPTY
             if (!screen.subtitlesEnabled) return
             val track = state.tracks.firstOrNull { screen.subtitleMediaId == state.mediaId && it.index == screen.subtitleTrackIndex }
                 ?: state.tracks.firstOrNull { screen.subtitleLanguage != null && it.language.equals(screen.subtitleLanguage, true) }
                 ?: state.tracks.firstOrNull { it.isDefault } ?: state.tracks.firstOrNull { it.isForced } ?: state.tracks.firstOrNull() ?: return
-            scope.launch(Dispatchers.IO) {
+            state.download = scope.launch(Dispatchers.IO) {
                 try {
-                    val content = JellyfinClient().downloadSubtitle(state.session, state.mediaId, track) ?: return@launch
+                    val content = runInterruptible { JellyfinClient().downloadSubtitle(state.session, state.mediaId, track) }
+                        ?: return@launch
                     val cues = SubtitleCues.parse(content)
                     synchronized(playbackLock) {
-                        if (subtitleStates[lower] === state && state.request === request) state.overlay.cues = cues
+                        if (isActive && subtitleStates[lower] === state) state.overlay.cues = cues
                     }
-                } catch (_: Exception) { plugin.slF4JLogger.warn("Could not load subtitle track ${track.index} for screen '${screen.name}'.") }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { plugin.slF4JLogger.warn("Could not load subtitle track ${track.index} for screen '${screen.name}'.") }
             }
         }
     }
