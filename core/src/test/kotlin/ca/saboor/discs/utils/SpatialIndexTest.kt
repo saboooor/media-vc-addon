@@ -26,8 +26,33 @@ class SpatialIndexTest {
                 i % 2 == 0 && (p.first - x) * (p.first - x) + (p.second - 50) * (p.second - 50) + p.third * p.third <= range * range
             }.toSet()
             assertEquals(expected, index.nearby("world", x, 50.0, 0.0, range).toSet())
+            assertEquals(expected.isNotEmpty(), index.hasNearby("world", x, 50.0, 0.0, range))
         }
         index.clear()
         assertTrue(index.nearby("world", 0.0, 0.0, 0.0, 256.0).isEmpty())
+    }
+
+    @Test fun `in-cell moves replace the value without retaining old positions or disturbing neighbors`() {
+        val index = SpatialIndex<Int, String>()
+        index.put(1, "world", -1.0, 64.0, 0.0, "old")
+        index.put(2, "world", -3.0, 64.0, 0.0, "neighbor")
+        index.put(1, "world", -2.0, 67.0, 0.0, "new")
+        assertFalse(index.hasNearby("world", -1.0, 64.0, 0.0, 1.0))
+        assertEquals(listOf("new"), index.nearby("world", -2.0, 67.0, 0.0, 0.0))
+        assertEquals(setOf("new", "neighbor"), index.nearby("world", -2.0, 64.0, 0.0, 3.0).toSet())
+        index.remove(1)
+        assertEquals(listOf("neighbor"), index.nearby("world", -3.0, 64.0, 0.0, 1.0))
+    }
+
+    @Test fun `sparse queries stay bounded across the entire coordinate range`() {
+        val index = SpatialIndex<Int, String>()
+        index.put(1, "world", -1.0, 64.0, 32.0, "near")
+        index.put(2, "world", 10_000.0, 64.0, 0.0, "far")
+        index.put(3, "other", 0.0, 64.0, 0.0, "different world")
+        assertEquals(listOf("near"), index.nearby("world", 0.0, 64.0, 0.0, 256.0))
+        assertEquals(setOf("near", "far"), index.nearby("world", 0.0, 64.0, 0.0, Double.MAX_VALUE).toSet())
+        assertFalse(index.hasNearby("empty", 0.0, 64.0, 0.0, Double.MAX_VALUE))
+        assertFalse(index.hasNearby("world", -1.0, 64.0, 32.0, -1.0))
+        assertTrue(index.nearby("world", 0.0, 64.0, 0.0, Double.NaN).isEmpty())
     }
 }

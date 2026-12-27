@@ -93,6 +93,6 @@ object PlayerAudience : Listener {
     fun nearby(world: String, x: Double, y: Double, z: Double, range: Double): List<Player> =
         positions(world, x, y, z, range).map { it.player }
     fun hasNearby(world: String, x: Double, y: Double, z: Double, range: Double): Boolean =
-        positions(world, x, y, z, range).isNotEmpty()
+        positions.hasNearby(worldNames[world] ?: world, x, y, z, range)
     fun shutdown() { entries.clear(); positions.clear(); worldNames.clear(); screenReady.clear() }
 }
