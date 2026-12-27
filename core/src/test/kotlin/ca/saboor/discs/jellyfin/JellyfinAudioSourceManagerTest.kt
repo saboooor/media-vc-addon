@@ -61,7 +61,13 @@ class JellyfinAudioSourceManagerTest {
             assertFalse(track.identifier.contains("private-token"))
             assertNotNull(track.makeClone())
             assertTrue(track.isSeekable)
-            val videoRef = library.grant(connection, JellyfinClient.Media(
+            assertEquals(1, source.backendCount)
+            library.disconnect(connection.owner)
+            assertEquals(0, source.backendCount)
+            val restored = library.connect(connection.owner, session)
+            assertNotNull(source.loadItem(playerManager, AudioReference(ref, null)))
+            assertEquals(1, source.backendCount)
+            val videoRef = library.grant(restored, JellyfinClient.Media(
                 "abcdef0123456789abcdef0123456789", "Movie", "", "", 120_000, "Movie"))
             val video = source.loadItem(playerManager, AudioReference(videoRef, null)) as AudioTrack
             assertFalse(video.isSeekable)

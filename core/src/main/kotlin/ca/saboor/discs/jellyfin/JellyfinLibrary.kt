@@ -20,6 +20,13 @@ class JellyfinLibrary(private val file: Path,
     private class State(val connections: List<Connection> = emptyList(), val grants: List<Grant> = emptyList())
     private class Snapshot(val connections: Map<UUID, Connection>, val grants: Map<UUID, Grant>) {
         val byId = connections.values.associateBy { it.id }
+        val byMedia = grants.values.associateBy { it.connection to it.mediaId }
+    }
+    private val pendingBurns = mutableMapOf<String, Int>()
+    private val retireListeners = java.util.concurrent.CopyOnWriteArraySet<(Connection) -> Unit>()
+    internal fun onRetire(listener: (Connection) -> Unit): AutoCloseable {
+        retireListeners.add(listener)
+        return AutoCloseable { retireListeners.remove(listener) }
     }
     private val gson = Gson()
     @Volatile private var snapshot: Snapshot
@@ -61,10 +68,32 @@ class JellyfinLibrary(private val file: Path,
         return old
     }
     @Synchronized fun grant(connection: Connection, media: JellyfinClient.Media): String {
+        return reserve(connection, media).also { finishBurn(it, true) }
+    }
+
+    // Only a newly written grant can be rolled back. Concurrent burns share it,
+    // and the first successful burn makes the reference permanent for every copy.
+    @Synchronized internal fun reserve(connection: Connection, media: JellyfinClient.Media): String {
         check(snapshot.connections[connection.owner] === connection) { "Jellyfin connection changed. Open the menu again." }
+        val prior = snapshot.byMedia[connection.id to media.id]
+        if (prior != null && prior.label == media.label && prior.type == media.type && prior.durationMs == media.durationMs) {
+            val reference = "jellyfin:${prior.id}"
+            pendingBurns.computeIfPresent(reference) { _, count -> count + 1 }
+            return reference
+        }
         val grant = Grant(UUID.randomUUID(), connection.id, media.id, media.label, media.type, media.durationMs)
         commit(Snapshot(snapshot.connections, snapshot.grants + (grant.id to grant)))
-        return "jellyfin:${grant.id}"
+        return "jellyfin:${grant.id}".also { pendingBurns[it] = 1 }
+    }
+
+    @Synchronized internal fun finishBurn(identifier: String, burned: Boolean) {
+        val count = pendingBurns[identifier] ?: return
+        if (burned) pendingBurns.remove(identifier)
+        else if (count > 1) pendingBurns[identifier] = count - 1
+        else {
+            pendingBurns.remove(identifier)
+            revoke(identifier)
+        }
     }
     @Synchronized fun revoke(identifier: String) {
         val id = parseReference(identifier) ?: return
@@ -81,7 +110,13 @@ class JellyfinLibrary(private val file: Path,
     }
     private fun commit(next: Snapshot) {
         persist(file, gson.toJson(State(next.connections.values.toList(), next.grants.values.toList())))
+        val previous = snapshot
         snapshot = next
+        if (previous.connections !== next.connections) {
+            for ((owner, old) in previous.connections) {
+                if (next.connections[owner]?.session !== old.session) retireListeners.forEach { it(old) }
+            }
+        }
     }
     companion object {
         private fun writePrivateFile(file: Path, json: String) {
