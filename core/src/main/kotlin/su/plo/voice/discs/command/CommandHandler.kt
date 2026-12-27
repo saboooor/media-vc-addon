@@ -17,7 +17,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 class CommandHandler: CommandExecutor, TabCompleter, PluginKoinComponent {
 
-    private val voiceServer: PlasmoVoiceServer? by getterOrNull<PlasmoVoiceServer>()
+    private val voiceServer: PlasmoVoiceServer? by getterOrNull()
 
     private val subCommands: MutableMap<String, SubCommand> = ConcurrentHashMap()
 
@@ -29,28 +29,17 @@ class CommandHandler: CommandExecutor, TabCompleter, PluginKoinComponent {
     }
 
     private fun registerPermissions(permissions: List<Pair<String, PermissionDefault>>) {
-        permissions.forEach { (perm, default) ->
-            try {
-                voiceServer?.minecraftServer?.permissionManager?.registerBukkit(
-                    "pv.addon.discs.$perm",
-                    default
-                )
-            } catch (_: Throwable) {}
+        val manager = voiceServer?.minecraftServer?.permissionManager
+        val pluginManager = Bukkit.getPluginManager()
+        permissions.forEach { (permission, default) ->
+            val name = "pv.addon.discs.$permission"
+            manager?.registerBukkit(name, default)
 
-            val bukkitDefault = when (default) {
-                PermissionDefault.TRUE -> org.bukkit.permissions.PermissionDefault.TRUE
-                PermissionDefault.FALSE -> org.bukkit.permissions.PermissionDefault.FALSE
-                PermissionDefault.NOT_OP -> org.bukkit.permissions.PermissionDefault.NOT_OP
-                else -> org.bukkit.permissions.PermissionDefault.OP
-            }
-
-            listOf("pv.addon.discs.$perm", "vc.addon.discs.$perm").forEach { permName ->
-                if (Bukkit.getPluginManager().getPermission(permName) == null) {
-                    try {
-                        Bukkit.getPluginManager().addPermission(
-                            org.bukkit.permissions.Permission(permName, bukkitDefault)
-                        )
-                    } catch (_: Throwable) {}
+            // Simple Voice Chat also works without the Plasmo Voice permission manager.
+            val bukkitDefault = org.bukkit.permissions.PermissionDefault.valueOf(default.name)
+            for (node in listOf(name, "vc.addon.discs.$permission")) {
+                if (pluginManager.getPermission(node) == null) {
+                    pluginManager.addPermission(org.bukkit.permissions.Permission(node, bukkitDefault))
                 }
             }
         }
@@ -63,30 +52,18 @@ class CommandHandler: CommandExecutor, TabCompleter, PluginKoinComponent {
         )
 
     override fun onCommand(sender: CommandSender, command: Command, label: String, arguments: Array<out String>): Boolean {
-        val player = sender.asPlayer()
-        val voicePlayer = voiceServer?.let { player?.asVoicePlayer(it) }
-
-        val subCommand = arguments.getOrNull(0) ?: run {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendMessage(unknownCommandComponent)
+        val subCommand = arguments.getOrNull(0)?.let { subCommands[it] } ?: run {
+            val source = voiceServer?.minecraftServer?.commandManager?.getCommandSource(sender)
+            if (source != null) {
+                source.sendMessage(unknownCommandComponent)
             } else {
                 sender.sendMessage(Component.text("Unknown subcommand. Available: ${subCommands.keys.joinToString(", ")}", NamedTextColor.RED))
             }
             return false
         }
 
-        subCommands[subCommand]?.let {
-            it.execute(sender, arguments)
-            return true
-        }
-
-        if (voicePlayer != null) {
-            voicePlayer.instance.sendMessage(unknownCommandComponent)
-        } else {
-            sender.sendMessage(Component.text("Unknown subcommand. Available: ${subCommands.keys.joinToString(", ")}", NamedTextColor.RED))
-        }
-
-        return false
+        subCommand.execute(sender, arguments)
+        return true
     }
 
     override fun onTabComplete(

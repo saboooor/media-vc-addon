@@ -121,6 +121,7 @@ build
 .kotlin/
 /pv-addon-groups/
 /*.jar
+.kotlin/
 
 # JVM heap dumps
 *.hprof

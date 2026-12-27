@@ -5,14 +5,14 @@ kotlinx = "1.7.3"
 koin-bom = "3.5.6"
 
 pv = "2.1.17"
-pv-lavaplayer = "1.2.0"
+pv-lavaplayer = "1.2.3"
 svc = "2.6.0"
 
 paper11605 = "1.16.5-R0.1-SNAPSHOT"
 paper11904 = "1.19.4-R0.1-SNAPSHOT"
 paper12006 = "1.20.6-R0.1-SNAPSHOT"
 reflection-remapper = "0.1.1"
-packet-events = "2.14.0"
+packet-events = "2.15.0"
 log4j = "2.17.1"
 
 crowdin = "1.1.0-SNAPSHOT"

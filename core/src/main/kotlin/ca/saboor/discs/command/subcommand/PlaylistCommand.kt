@@ -60,6 +60,7 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.Audio
 /** Playlist inventories are only inspected/edited on their region's server thread. */
 class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(), Listener {
     private val discHelper: DiscHelper by inject()
+    private val jukeboxHelper: su.plo.voice.discs.block.JukeboxHelper by inject()
     init { jukeboxes.shouldLoop = { playbackModes(it).first } }
     private class Pending(val overwrite: Boolean = false, @Volatile var created: Long = System.currentTimeMillis()) {
         @Volatile var tracks: List<AudioTrack>? = null
@@ -374,6 +375,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
 
     /** Called only on the inventory's server thread, after the inventory mutation commits. */
     fun startChestQueue(block: Block, chest: Container, player: Player? = null, initialIndex: Int? = null, initialPositionMs: Long = 0L, initiallyPaused: Boolean = false) {
+        if (jukeboxHelper.isPlaylistMode(block)) return
         if (block.type != Material.JUKEBOX || isQueued(block) || jukeboxes.isPlaying(block) ||
             block.asJukebox()?.record?.type != Material.AIR) return
         val initial = queueSnapshot(chest)

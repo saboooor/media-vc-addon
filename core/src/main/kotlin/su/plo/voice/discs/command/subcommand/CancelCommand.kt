@@ -27,12 +27,9 @@ class CancelCommand : SubCommand() {
         val player = sender.asPlayer() ?: return@launchAndForget
         val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
 
-        if (!player.hasPermission("pv.addon.discs.cancel") && !player.hasPermission("vc.addon.discs.cancel")) {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.no_permission")
-            } else {
-                player.sendMessage(Component.text("You don't have permission to do this.", NamedTextColor.RED))
-            }
+        if (!checkCanExecute(player)) {
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.no_permission")
+                ?: player.sendMessage(Component.text("You don't have permission to do this.", NamedTextColor.RED))
             return@launchAndForget
         }
 
@@ -42,28 +39,19 @@ class CancelCommand : SubCommand() {
             ?.takeIf { hasOtherPerm }
             ?.let {
                 Bukkit.getPlayer(it) ?: run {
-                    if (voicePlayer != null) {
-                        voicePlayer.instance.sendTranslatable("pv.addon.discs.error.player_not_found")
-                    } else {
-                        player.sendMessage(Component.text("Player not found.", NamedTextColor.RED))
-                    }
+                    voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.player_not_found")
+                        ?: player.sendMessage(Component.text("Player not found.", NamedTextColor.RED))
                     return@launchAndForget
                 }
             }
             ?: player
 
         if (hornManager.cancelTrack(target, HornCancelCommandCause()) != null) {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.success.canceled")
-            } else {
-                player.sendMessage(Component.text("Playback cancelled.", NamedTextColor.GREEN))
-            }
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.success.canceled")
+                ?: player.sendMessage(Component.text("Playback cancelled.", NamedTextColor.GREEN))
         } else {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.nothing_to_cancel")
-            } else {
-                player.sendMessage(Component.text("Nothing to cancel.", NamedTextColor.RED))
-            }
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.nothing_to_cancel")
+                ?: player.sendMessage(Component.text("Nothing to cancel.", NamedTextColor.RED))
         }
     }
 

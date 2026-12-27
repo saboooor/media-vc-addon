@@ -49,7 +49,7 @@ class BurnCommand : SubCommand() {
         val player = source.asPlayer() ?: return listOf()
         val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
 
-        if (!player.hasPermission("pv.addon.discs.burn") && !player.hasPermission("vc.addon.discs.burn")) return listOf()
+        if (!checkCanExecute(player)) return listOf()
 
         if (arguments.size < 2) return listOf()
         if (arguments.size == 2) {
@@ -77,11 +77,8 @@ class BurnCommand : SubCommand() {
     private fun checkBurnable(player: Player, voicePlayer: VoicePlayer?, item: ItemStack): Boolean {
 
         if (!discHelper.isRecord(item) && !(config.goatHorn.enabled && item.type.name == "GOAT_HORN")) {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.not_a_record")
-            } else {
-                player.sendMessage(Component.text("You need to have a record in your hand to burn it", NamedTextColor.RED))
-            }
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.not_a_record")
+                ?: player.sendMessage(Component.text("You need to have a record in your hand to burn it", NamedTextColor.RED))
             return false
         }
 
@@ -93,11 +90,8 @@ class BurnCommand : SubCommand() {
                 !player.hasPermission("vc.addon.discs.burn.burnable_check_bypass")
             )
         ) {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.not_burnable")
-            } else {
-                player.sendMessage(Component.text("This record is not burnable", NamedTextColor.RED))
-            }
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.not_burnable")
+                ?: player.sendMessage(Component.text("This record is not burnable", NamedTextColor.RED))
             return false
         }
 
@@ -112,21 +106,15 @@ class BurnCommand : SubCommand() {
         }
         val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
 
-        if (!player.hasPermission("pv.addon.discs.burn") && !player.hasPermission("vc.addon.discs.burn")) {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.no_permission")
-            } else {
-                player.sendMessage(Component.text("No permission", NamedTextColor.RED))
-            }
+        if (!checkCanExecute(player)) {
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.no_permission")
+                ?: player.sendMessage(Component.text("No permission", NamedTextColor.RED))
             return@launch
         }
 
         val identifier = arguments.getOrNull(1) ?: run {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.usage.burn")
-            } else {
-                player.sendMessage(Component.text("Usage: /disc burn <url> [label]", NamedTextColor.RED))
-            }
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.usage.burn")
+                ?: player.sendMessage(Component.text("Usage: /disc burn <url> [label]", NamedTextColor.RED))
             return@launch
         }
 
@@ -171,11 +159,8 @@ class BurnCommand : SubCommand() {
             } catch (e: Exception) {
                 if (e is CancellationException && e !is kotlinx.coroutines.TimeoutCancellationException) throw e
                 val errorMsg = e.message ?: "Unexpected error"
-                if (voicePlayer != null) {
-                    voicePlayer.instance.sendTranslatable("pv.addon.discs.error.get_track_fail", errorMsg)
-                } else {
-                    player.sendMessage(Component.text("Failed to get track: $errorMsg", NamedTextColor.RED))
-                }
+                voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.get_track_fail", errorMsg)
+                    ?: player.sendMessage(Component.text("Failed to get track: $errorMsg", NamedTextColor.RED))
                 debugLogger.log("Failed to load track", e)
                 return@launch
             }
@@ -231,11 +216,8 @@ class BurnCommand : SubCommand() {
                     hornHelper.setEmptyInstrument(item)
                 }
 
-                if (voicePlayer != null) {
-                    voicePlayer.instance.sendTranslatable("pv.addon.discs.success.burn", name)
-                } else {
-                    player.sendMessage(Component.text("Disc burned. Label: $name", NamedTextColor.GREEN))
-                }
+                voicePlayer?.instance?.sendTranslatable("pv.addon.discs.success.burn", name)
+                    ?: player.sendMessage(Component.text("Disc burned. Label: $name", NamedTextColor.GREEN))
             }
         } finally {
             progress.cancel()
