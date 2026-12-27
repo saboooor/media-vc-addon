@@ -726,7 +726,9 @@ class VideoPlayer(
                         // Independent frames let overloaded/returning clients recover immediately,
                         // rather than displaying only the once-per-second keyframes.
                         encoder = H264StreamEncoder(ffmpegPath, width, height, fps, companionBitrateKbps,
-                            keyframeInterval = 1, output = ::sendH264)
+                            keyframeInterval = 1) { source, number, data, key, _ ->
+                            sendH264(source, number, data, key)
+                        }
                         h264Encoder = encoder
                     }
                     if (encoder.submit(sourceFrame)) rgbDelivered = true
