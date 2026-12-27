@@ -9,6 +9,11 @@ internal class NearbyJukeboxQuery(val x: Double, val y: Double, val z: Double, v
     val maxChunkX = floor((x + radius) / 16).toInt()
     val minChunkZ = floor((z - radius) / 16).toInt()
     val maxChunkZ = floor((z + radius) / 16).toInt()
+    fun loadedChunks(loaded: (Int, Int) -> Boolean) = buildList {
+        for (cx in minChunkX..maxChunkX) for (cz in minChunkZ..maxChunkZ) {
+            if (loaded(cx, cz)) add(cx to cz)
+        }
+    }
     fun distanceSquared(blockX: Int, blockY: Int, blockZ: Int): Double {
         val dx = blockX + 0.5 - x
         val dy = blockY + 0.5 - y
