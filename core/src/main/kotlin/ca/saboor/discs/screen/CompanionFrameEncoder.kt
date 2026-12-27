@@ -10,7 +10,7 @@ import javax.imageio.ImageWriter
 import javax.imageio.stream.MemoryCacheImageOutputStream
 
 /** Encodes a complete video display as one JPEG. Transport handles fragmentation. */
-internal class CompanionFrameEncoder {
+internal class CompanionFrameEncoder : AutoCloseable {
     private var pixels = IntArray(0)
     private var image: BufferedImage? = null
     private var cached: ByteArray? = null
@@ -18,6 +18,15 @@ internal class CompanionFrameEncoder {
     private var cachedHeight = 0
     private var cachedQuality = 0
     private var writer: ImageWriter? = null
+
+    override fun close() {
+        if (image == null && writer == null) return
+        writer?.dispose()
+        writer = null
+        image = null
+        pixels = IntArray(0)
+        cached = null
+    }
 
     private fun getWriter(): ImageWriter {
         writer?.let { return it }
@@ -52,7 +61,7 @@ internal class CompanionFrameEncoder {
         cached = null // Failed encodes must not reuse a JPEG from the previous pixel buffer.
 
         val imageWriter = getWriter()
-        val estimatedSize = minOf(4 * 1024 * 1024, maxOf(32 * 1024, (pixelCount / 4)))
+        val estimatedSize = minOf(ScreenFramePackets.MAX_BYTES, maxOf(32 * 1024, (pixelCount / 4)))
         val bytes = ByteArrayOutputStream(estimatedSize)
         MemoryCacheImageOutputStream(bytes).use { output ->
             imageWriter.output = output
@@ -66,7 +75,7 @@ internal class CompanionFrameEncoder {
             }
         }
         return bytes.toByteArray().also {
-            require(it.size <= 4 * 1024 * 1024)
+            require(it.size <= ScreenFramePackets.MAX_BYTES)
             cached = it; cachedWidth = screenWidth; cachedHeight = screenHeight; cachedQuality = jpegQuality
         }
     }

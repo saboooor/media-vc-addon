@@ -336,9 +336,9 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
             var nextFrameTime = System.nanoTime()
             while (isActive && controls.failure == null) {
                 if (!controls.isStream && controls.duration > 0 && controls.position >= controls.duration) break
-                if (controls.paused) {
+                if (controls.paused || controls.videoPreroll.waiting()) {
                     endStream()
-                    controls.awaitResume()
+                    if (controls.paused) controls.awaitResume() else delay(5)
                     nextFrameTime = System.nanoTime()
                     continue
                 }
@@ -346,7 +346,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                 if (remaining > 0) delay(remaining.nanoseconds)
                 // Controls and transmission share a monitor; no fetched frame survives a suspension.
                 val sent = synchronized(controls) {
-                    if (controls.paused || controls.failure != null) false
+                    if (controls.paused || controls.videoPreroll.waiting() || controls.failure != null) false
                     else playbackPlayer.provide()?.let { frame ->
                         if (controls.visualizing || controls.autoMixAnalysis || controls.tempoAnalysis) {
                             val tap = spectrumTap ?: PlaybackSpectrumTap(frame.format).also { spectrumTap = it }
@@ -366,7 +366,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
                         secondaryPv?.sendAudioFrame(secondaryEncrypted!!, sequence, distance)
                         primarySvc?.send(primary)
                         if (secondary != null) secondarySvc?.send(secondary)
-                        controls.frameSent(playbackPlayer, frame.timecode)
+                        controls.frameSent(playbackPlayer, frame.timecode, sequence)
                         sequence++
                         true
                     } ?: false

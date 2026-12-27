@@ -158,14 +158,26 @@ class PlaybackControls(
     @Volatile var initialPositionMs: Long = initialPositionMs
         private set
     /** Position of audio actually transmitted, unavailable while a new stream/seek buffers. */
-    @Volatile var transmittedPositionMs: Long? = null
-        private set
-    @Synchronized internal fun frameSent(player: AudioPlayer, timecodeMs: Long) {
+    internal val videoPreroll = ca.saboor.discs.screen.VideoPreroll()
+    private data class Transmission(val positionMs: Long, val sequence: Long, val rate: Double)
+    @Volatile private var transmission: Transmission? = null
+    val transmittedPositionMs: Long? get() = transmission?.positionMs
+    internal val awaitingAudio: Boolean get() = !paused && transmission == null
+
+    internal fun videoTiming(videoMs: Long, sources: List<java.util.UUID>): ca.saboor.discs.screen.VideoTiming? {
+        val audio = transmission ?: return null
+        if (sources.isEmpty() || paused) return null
+        val offset = (videoMs - audio.positionMs) / audio.rate
+        if (!offset.isFinite() || kotlin.math.abs(offset) > 1000) return null
+        return ca.saboor.discs.screen.VideoTiming(audio.sequence * 20 + offset.toLong(), sources, offset.toInt())
+    }
+
+    @Synchronized internal fun frameSent(player: AudioPlayer, timecodeMs: Long, sequence: Long = 0) {
         if (player !in players) return
         val track = player.playingTrack ?: return
         sentAudioMs += 20
         val rawPosition = if (track is JellyfinTranscodedTrack) track.absoluteFramePosition(timecodeMs) else timecodeMs
-        transmittedPositionMs = timescaleClock.sent(rawPosition)
+        transmission = Transmission(timescaleClock.sent(rawPosition), sequence, playbackRate)
         startingDuration = null
     }
     // DelegatedAudioTrack can hold its monitor until playback drains. Reading its
@@ -205,7 +217,7 @@ class PlaybackControls(
             val current = player.playingTrack as? JellyfinTranscodedTrack ?: return false
             player to current.withAudioTrack(track, target).also { it.userData = current.userData }
         }
-        transmittedPositionMs = null
+        transmission = null
         initialPositionMs = target
         timescaleClock.reset(target)
         replacements.forEach { (player, replacement) -> player.stopTrack(); player.playTrack(replacement) }
@@ -281,7 +293,7 @@ class PlaybackControls(
     @Synchronized fun seekTo(positionMs: Long) {
         if (!seekable) return
         val target = positionMs.coerceIn(trimmedStartMs.coerceAtMost((duration - 1).coerceAtLeast(0)), (duration - 1).coerceAtLeast(0))
-        transmittedPositionMs = null
+        transmission = null
         timescaleClock.reset(target)
         initialPositionMs = target
         players.forEach { seekPlayer(it, target) }

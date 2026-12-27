@@ -53,4 +53,12 @@ class VideoAudioSyncTest {
         } finally { process.destroyForcibly(); log.delete() }
     }
 
+
+    @Test fun `demand grace resets when the audience returns`() {
+        val demand = VideoDemand()
+        assertFalse(demand.shouldReopen(true, false, 0))
+        assertFalse(demand.shouldReopen(false, false, 2_999_999_999L))
+        assertFalse(demand.shouldReopen(false, true, 3_000_000_000L))
+        assertTrue(demand.shouldReopen(false, true, 6_000_000_000L))
+    }
 }

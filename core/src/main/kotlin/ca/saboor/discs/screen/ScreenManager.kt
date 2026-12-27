@@ -372,15 +372,23 @@ class ScreenManager : PluginKoinComponent {
         }
     }
 
+    internal fun prepareVideo(block: Block, gate: VideoPreroll) {
+        val settings = config.screen
+        if (!settings.enabled || !settings.companionRgb || !settings.companionAdaptiveSync) return
+        val screen = getScreenForJukebox(block) ?: return
+        val range = settings.maxDistance.coerceIn(8, 128) + kotlin.math.hypot(screen.columns.toDouble(), screen.rows.toDouble()) / 2
+        if (PlayerAudience.nearby(screen.worldName, screen.centerX, screen.centerY, screen.centerZ, range)
+                .any { CompanionScreens.buffered(it) }) gate.begin()
+    }
+
     internal fun onJukeboxPlay(
-        block: Block, identifier: String, artworkUrl: String?, isYouTubeMusic: Boolean, controls: PlaybackControls
+        block: Block, identifier: String, artworkUrl: String?, isYouTubeMusic: Boolean, controls: PlaybackControls, voiceIds: List<UUID> = emptyList()
     ) {
         val screen = getScreenForJukebox(block) ?: return
         // A restored queue can already be paused before its callbacks are attached.
         synchronized(playbackLock) {
-            playVideo(screen, identifier, controls.initialPositionMs, artworkUrl, isYouTubeMusic) {
-                controls.transmittedPositionMs
-            }
+            startVideo(screen, identifier, controls.initialPositionMs, artworkUrl, isYouTubeMusic,
+                { controls.transmittedPositionMs }, controls, voiceIds)
             playbacks[screen.name.lowercase(Locale.ROOT)]?.paused = controls.paused
         }
     }
@@ -427,6 +435,11 @@ class ScreenManager : PluginKoinComponent {
         artworkUrl: String? = null,
         isYouTubeMusic: Boolean = false,
         playbackPositionMs: (() -> Long?)? = null
+    ) = startVideo(screen, identifier, startPositionMs, artworkUrl, isYouTubeMusic, playbackPositionMs, null, emptyList())
+
+    private fun startVideo(
+        screen: Screen, identifier: String, startPositionMs: Long, artworkUrl: String?, isYouTubeMusic: Boolean,
+        playbackPositionMs: (() -> Long?)?, controls: PlaybackControls?, voiceIds: List<UUID>
     ) {
         val lower = screen.name.lowercase(Locale.ROOT)
         val request = synchronized(playbackLock) {
@@ -516,7 +529,7 @@ class ScreenManager : PluginKoinComponent {
                     configuredPath = config.screen.ffmpegPath,
                     autoInstall = config.screen.autoInstallFfmpeg,
                     onProgress = { stage.set(it) }
-                ) ?: config.screen.ffmpegPath
+                )
 
                 val videoPlayer = VideoPlayer(
                     screen = screen,
@@ -537,7 +550,16 @@ class ScreenManager : PluginKoinComponent {
                     distanceAdaptiveDithering = isDistanceAdaptiveDithering(screen),
                     fps = initialScreenFps,
                     maxDistance = config.screen.maxDistance.coerceIn(8, 128),
-                    ffmpegPath = resolvedFfmpegPath,
+                    ffmpegPath = resolvedFfmpegPath ?: config.screen.ffmpegPath,
+                    hasFfmpeg = resolvedFfmpegPath != null,
+                    companionDownloadUrl = config.screen.companionDownloadUrl,
+                    preroll = controls?.videoPreroll,
+                    seekable = { controls?.seekable == true && !controls.isStream },
+                    videoTiming = if (controls == null || voiceIds.isEmpty()) null else
+                        { time -> controls.videoTiming(time, voiceIds) },
+                    sync = with(config.screen) {
+                        AdaptiveSync(companionAdaptiveSync, companionInitialLeadMs, companionMinLeadMs, companionMaxLeadMs)
+                    },
                     fallbackImageUrl = fallbackImg,
                     coroutineScope = scope,
                     sourceUrlForSeek = if (jellyfin != null && jfClient != null && jfVideoMaxHeight != null) {

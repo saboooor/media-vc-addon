@@ -1,5 +1,6 @@
 package su.plo.voice.discs.event
 
+import java.util.concurrent.TimeUnit
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.command.subcommand.PlaylistCommand
 import ca.saboor.discs.audio.PlaybackFailure
@@ -526,6 +527,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     }
                 }
 
+            if (controls.transitionPartner == null) screenManager?.prepareVideo(block, controls.videoPreroll)
             val job = if (noteBlock == null) audioPlayerManager.startTrackJob(
                 track = track, pvSource = pvSource, distance = distance,
                 svcChannel = svcChannel, controls = controls
@@ -546,24 +548,24 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     screenManager?.onJukeboxPause(block, isPaused)
                 }
                 controls.onSeek = { targetMs ->
+                    screenManager?.prepareVideo(block, controls.videoPreroll)
                     screenManager?.onJukeboxSeek(block, targetMs)
                 }
                 val videoIdentifier = track.info.uri?.takeIf { it.isNotBlank() } ?: track.info.identifier?.takeIf { it.isNotBlank() } ?: identifier
                 val isYouTubeMusic = track.info.author.contains("- Topic", ignoreCase = true) ||
                     identifier.contains("music.youtube.com") || (track.info.uri ?: "").contains("music.youtube.com")
+                val voiceIds = listOfNotNull(pvSource?.id, notePvSource?.id, svcChannel?.id, noteSvcChannel?.id)
                 screenManager?.onJukeboxPlay(block, if (identifier.startsWith("jellyfin:")) identifier else videoIdentifier,
-                    artworkUrl = track.info.artworkUrl, isYouTubeMusic = isYouTubeMusic, controls = controls)
-                var lastExistenceCheck = System.currentTimeMillis()
-                var lastRecordReset = System.currentTimeMillis()
-                var lastAudioCheck = System.currentTimeMillis()
-                var loadingMillis = 0L
+                    artworkUrl = track.info.artworkUrl, isYouTubeMusic = isYouTubeMusic, controls = controls, voiceIds = voiceIds)
+                var lastExistenceCheck = System.nanoTime()
+                var lastRecordReset = lastExistenceCheck
+                var lastAudio = lastExistenceCheck
 
                 while (job.isActive && !(!chestQueue && autoplaySkips.contains(controls))) {
-                    val currentTime = System.currentTimeMillis()
-                    if (!controls.paused && controls.position == 0L) loadingMillis += currentTime - lastAudioCheck
-                    else loadingMillis = 0L
-                    lastAudioCheck = currentTime
-                    if (loadingMillis >= 30_000L) {
+                    val currentTime = System.nanoTime()
+                    // A resumed or trimmed track has a nonzero position before it sends any audio.
+                    if (!controls.awaitingAudio) lastAudio = currentTime
+                    if (currentTime - lastAudio >= TimeUnit.SECONDS.toNanos(30)) {
                         controls.fail("Audio stream did not start within 30 seconds")
                     }
                     if (controls.failure != null) break
@@ -571,7 +573,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     val timeSinceRecordReset = currentTime - lastRecordReset
 
                     // Check if jukebox still exists every 3 seconds
-                    if (timeSinceExistenceCheck >= 3_000L) {
+                    if (timeSinceExistenceCheck >= TimeUnit.SECONDS.toNanos(3)) {
                         val position = suspendSyncAt(block.location, voiceServer, plugin) {
                             when {
                                 block.type != Material.JUKEBOX -> null
@@ -594,11 +596,11 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                         }
 
                         prefetchAutoplay()
-                        lastExistenceCheck = System.currentTimeMillis()
+                        lastExistenceCheck = System.nanoTime()
                     }
 
                     // Reset record state every 30 seconds
-                    if (!chestQueue && timeSinceRecordReset >= 30_000L) {
+                    if (!chestQueue && timeSinceRecordReset >= TimeUnit.SECONDS.toNanos(30)) {
                         suspendSyncAt(block.location, voiceServer, plugin) {
                             val jukebox = block.asJukebox() ?: return@suspendSyncAt
                             if (hasPlaylist(block)) return@suspendSyncAt
@@ -610,7 +612,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                             }
                             jukebox.update()
                         }
-                        lastRecordReset = System.currentTimeMillis()
+                        lastRecordReset = System.nanoTime()
                     }
 
                     delay(100L)

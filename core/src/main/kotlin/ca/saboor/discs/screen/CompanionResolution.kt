@@ -4,6 +4,7 @@ import kotlin.math.floor
 import kotlin.math.min
 
 internal object CompanionResolution {
+    private const val MAX_PIXELS = 8_294_400
     data class Size(val width: Int, val height: Int)
     data class MapSizeLimit(val columns: Int, val rows: Int)
 
@@ -26,16 +27,17 @@ internal object CompanionResolution {
         val requestedSize = size(mapWidth, mapHeight, requested)
         val maximumSize = size(mapWidth, mapHeight, maximum)
         val factor = min(
-            1.0,
+            min(1.0, kotlin.math.sqrt(MAX_PIXELS.toDouble() / requestedSize.width / requestedSize.height)),
             min(
                 maximumSize.width.toDouble() / requestedSize.width,
                 maximumSize.height.toDouble() / requestedSize.height
             )
         )
-        return Size(
-            floor(requestedSize.width * factor).toInt().coerceAtLeast(1),
-            floor(requestedSize.height * factor).toInt().coerceAtLeast(1)
-        )
+        val width = floor(requestedSize.width * factor).toInt().coerceAtLeast(1)
+        val height = floor(requestedSize.height * factor).toInt().coerceAtLeast(1)
+        // YUV 4:2:0 needs even dimensions. Leave room for the encoder's last row/column.
+        val paddedPixels = ((width + 1) and -2).toLong() * ((height + 1) and -2)
+        return if (paddedPixels <= MAX_PIXELS) Size(width, height) else Size(width and -2, height and -2)
     }
 
     fun fitWithin(width: Int, height: Int, maxWidth: Int, maxHeight: Int): Size {
@@ -58,7 +60,7 @@ internal object CompanionResolution {
         val match = SHOWINFO_SIZE_REGEX.find(line) ?: return null
         val width = match.groupValues[1].toIntOrNull() ?: return null
         val height = match.groupValues[2].toIntOrNull() ?: return null
-        require(width in 1..8192 && height in 1..8192 && width.toLong() * height <= 8_294_400)
+        require(width in 1..8192 && height in 1..8192 && width.toLong() * height <= MAX_PIXELS)
         return Size(width, height)
     }
 }

@@ -379,6 +379,18 @@ class AddonConfig {
         @ConfigField(comment = "H.264 maximum bitrate in kilobits/second per screen (256-20000); default 4000")
         var companionBitrateKbps: Int = 4000
 
+        @ConfigField(comment = "Buffer linked video ahead of voice playback for compatible companions")
+        var companionAdaptiveSync: Boolean = true
+
+        @ConfigField(comment = "Initial video lead in milliseconds, bounded by the minimum and maximum")
+        var companionInitialLeadMs: Int = 200
+
+        @ConfigField(comment = "Minimum adaptive video lead in milliseconds (40-500)")
+        var companionMinLeadMs: Int = 75
+
+        @ConfigField(comment = "Maximum adaptive video lead in milliseconds (up to 500)")
+        var companionMaxLeadMs: Int = 500
+
         @ConfigField(comment = "Ordered dithering strength in RGB levels (0-32; 0 disables, default 12). Higher values add more visible texture")
         var ditherStrength: Int = 12
 
@@ -387,6 +399,9 @@ class AddonConfig {
 
         @ConfigField(comment = "Path to ffmpeg executable on server (can be 'ffmpeg', or a relative path like 'plugins/vc-addon-discs/bin/ffmpeg')")
         var ffmpegPath: String = "ffmpeg"
+
+        @ConfigField(comment = "Web link for the Screen Companion download button. Leave blank to hide the button.")
+        var companionDownloadUrl: String = "https://github.com/saboooor/media-vc-addon/actions/workflows/build.yml"
 
         @ConfigField(comment = "Automatically download static portable FFmpeg into plugins/vc-addon-discs/bin/ffmpeg if not found on the server")
         var autoInstallFfmpeg: Boolean = true

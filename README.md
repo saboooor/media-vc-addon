@@ -447,7 +447,9 @@ Set `[screen].max_resolution` to `map`, `720p`, `1080p` (default), or `source` (
 
 Set `[screen].map_size_limit` to a size such as `8x5` to limit the vanilla map display to a centered 8-by-5 area; the remaining outer frames show black letterboxing. This does not prevent large screens from being created. Companion users see the full screen, so install the [screen companion](screen-companion/README.md) to view larger screens.
 
-Players without the companion are shown a clickable download notice when viewing a screen larger than this map limit.
+The [companion's optional voice sync](screen-companion/README.md#voice-playback-sync) uses Simple Voice Chat or Plasmo Voice playback timing to align video to the audio you hear. Install the updated server plugin and companion 0.1.4 together. Linked screens prebuffer at startup and after seeking for up to 500 ms. The server adjusts the video lead from an initial 200 ms within a default range of 75–500 ms. Set `[screen].companion_adaptive_sync = false` to disable prebuffering and adaptive delivery. The voice mod still handles audio, proximity and physical stereo.
+
+Players without the companion see a download notice on oversized screens. Set `[screen].companion_download_url` to your own HTTP or HTTPS download page, or leave it blank to hide the button. By default it opens the GitHub build workflow. Download the universal companion artifact from a successful run.
 
 Companion video now uses low-latency H.264 by default, with `[screen].companion_codec = "h264"` and `companion_bitrate_kbps = 4000`. FFmpeg must include `libx264`; encoder failures fall back to JPEG. Set the codec to `jpeg` for independent frames. The companion bundles a pure Java decoder, so no client FFmpeg installation is required. H.264 reduces repeated image data but uses client CPU for software decoding. Both jars must use protocol v5; older companions receive vanilla maps. Settings apply to newly started playback. See [companion streaming details](screen-companion/README.md#h264-streaming).
 

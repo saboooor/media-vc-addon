@@ -9,8 +9,8 @@ import org.bukkit.Bukkit
 import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
 import org.bukkit.event.Listener
-import org.bukkit.event.player.PlayerChangedWorldEvent
 import org.bukkit.event.player.PlayerQuitEvent
+import org.bukkit.event.player.PlayerChangedWorldEvent
 import org.bukkit.plugin.java.JavaPlugin
 import org.bukkit.plugin.messaging.PluginMessageListener
 
@@ -84,17 +84,40 @@ object CompanionScreens : Listener, PluginMessageListener {
     const val HELLO = "vcb:screen_hello"
     const val FRAME = "vcb:screen_rgb"
     const val METADATA = "vcb:screen_metadata"
+    const val CLOCK = "vcb:screen_clock"
+    private val monitoring = ConcurrentHashMap.newKeySet<UUID>()
+    private val buffering = ConcurrentHashMap.newKeySet<UUID>()
+    private val reports = ConcurrentHashMap<Int, ConcurrentHashMap<UUID, ViewerLead>>()
     const val CLEAR = "vcb:screen_clear"
     private val clients = ConcurrentHashMap.newKeySet<UUID>()
     private val subscribers = ScreenSubscriptions()
     fun start(plugin: JavaPlugin) {
         plugin.server.messenger.registerIncomingPluginChannel(plugin, HELLO, this)
+        plugin.server.messenger.registerIncomingPluginChannel(plugin, CLOCK, this)
+        plugin.server.messenger.registerOutgoingPluginChannel(plugin, CLOCK)
         plugin.server.messenger.registerOutgoingPluginChannel(plugin, FRAME)
         plugin.server.messenger.registerOutgoingPluginChannel(plugin, METADATA)
         plugin.server.messenger.registerOutgoingPluginChannel(plugin, CLEAR)
         plugin.server.pluginManager.registerEvents(this, plugin)
     }
     override fun onPluginMessageReceived(channel: String, player: Player, message: ByteArray) {
+        if (channel == CLOCK && message.isNotEmpty()) {
+            val id = player.uniqueId
+            if (message.contentEquals(byteArrayOf(3))) {
+                forget(id)
+                ca.saboor.discs.utils.PlayerAudience.levelReady(id, player)
+            } else if (message.size == 1 && message[0].toInt() in 1..2) {
+                monitoring.add(id)
+                if (message[0].toInt() == 2) buffering.add(id)
+            } else if (message.size == 10 && message[0].toInt() == 2 && id in buffering) {
+                val input = ByteBuffer.wrap(message, 1, 9)
+                val viewer = reports[input.int]?.get(id) ?: return
+                val margin = input.int
+                val slow = input.get().toInt()
+                if ((margin == Int.MIN_VALUE || margin in -2000..1000) && slow in 0..1)
+                    viewer.report(margin, slow == 1, System.nanoTime())
+            }
+        }
         if (channel == HELLO && supportsProtocol(message)) {
             clients.add(player.uniqueId)
         }
@@ -102,8 +125,25 @@ object CompanionScreens : Listener, PluginMessageListener {
     fun capable(player: Player) = clients.contains(player.uniqueId)
     internal fun available(anchor: Int, player: Player) = capable(player) && subscribers.available(anchor, player.uniqueId)
     internal fun subscribed(anchor: Int, player: Player) = subscribers.contains(anchor, player.uniqueId)
+    fun buffered(player: Player) = capable(player) && player.uniqueId in buffering
+
+    internal fun lead(anchor: Int, player: Player, config: AdaptiveSync): Int {
+        if (!config.enabled || !buffered(player)) return 0
+        return reports.computeIfAbsent(anchor) { ConcurrentHashMap() }
+            .computeIfAbsent(player.uniqueId) { ViewerLead(config) }.lead
+    }
+
+    // A clock-only reset discards queued pictures but leaves the displayed texture intact.
+    fun resetTiming(anchor: Int) {
+        val packet = WrapperPlayServerPluginMessage(CLOCK, ByteBuffer.allocate(4).putInt(anchor).array())
+        reports[anchor]?.forEach { (id, viewer) ->
+            viewer.resetTiming()
+            Bukkit.getPlayer(id)?.let { PacketEvents.getAPI().playerManager.sendPacketSilently(it, packet) }
+        }
+    }
+
     private val sequence = java.util.concurrent.atomic.AtomicInteger()
-    fun frame(screen: Screen, jpeg: ByteArray, players: List<Player>, codec: Int = 0, width: Int = 0, height: Int = 0, stream: Int = 0, frame: Int = 0, keyframe: Boolean = true) {
+    fun frame(screen: Screen, jpeg: ByteArray, players: List<Player>, codec: Int = 0, width: Int = 0, height: Int = 0, stream: Int = 0, frame: Int = 0, keyframe: Boolean = true, timing: VideoTiming? = null, early: Boolean = false) {
         require(jpeg.size <= ScreenFramePackets.MAX_BYTES)
         val ids = screen.flatMapIds
         require(ids.size == screen.columns * screen.rows && ids.size in 1..MAX_SCREEN_MAPS)
@@ -113,6 +153,10 @@ object CompanionScreens : Listener, PluginMessageListener {
         val manager = PacketEvents.getAPI().playerManager
         var layout: WrapperPlayServerPluginMessage? = null
         val viewers = players.filter { viewer ->
+            if (early) {
+                val report = reports[anchor]?.get(viewer.uniqueId) ?: return@filter false
+                if (!buffered(viewer) || report.lead <= 0 || (keyframe && !report.acceptPicture())) return@filter false
+            }
             capable(viewer) && subscribers.subscribe(anchor, viewer.uniqueId) {
                 val packet = layout ?: metadataPacket(screen).also { layout = it }
                 manager.sendPacketSilently(viewer, packet)
@@ -121,6 +165,10 @@ object CompanionScreens : Listener, PluginMessageListener {
             return
         }
         val number = sequence.incrementAndGet()
+        if (timing != null && monitoring.isNotEmpty()) {
+            val clock = WrapperPlayServerPluginMessage(CLOCK, timing.encode(anchor, number, early))
+            for (viewer in viewers) if (viewer.uniqueId in monitoring) manager.sendPacketSilently(viewer, clock)
+        }
         ScreenFramePackets.emit(
             anchor, number, screen.columns, screen.rows, codec, width, height, stream, frame, keyframe, jpeg
         ) { chunk ->
@@ -132,30 +180,44 @@ object CompanionScreens : Listener, PluginMessageListener {
     internal fun retainViewers(anchor: Int, nearby: List<Player>) {
         if (!subscribers.hasViewers(anchor)) return
         val departed = subscribers.departed(anchor, nearby.mapTo(HashSet()) { it.uniqueId })
-        if (departed.isNotEmpty()) clearViewers(anchor, departed)
+        if (departed.isNotEmpty()) {
+            reports[anchor]?.let { viewers -> departed.forEach { viewers.remove(it) } }
+            clearViewers(anchor, departed)
+        }
     }
 
-    fun clear(mapId: Int) {
-        val viewers = subscribers.retire(mapId)
-        if (viewers.isNotEmpty()) clearViewers(mapId, viewers)
+    fun leave(anchor: Int, id: UUID) {
+        reports[anchor]?.remove(id)
+        if (subscribers.leave(anchor, id)) clearViewers(anchor, listOf(id))
     }
-
+    fun clear(anchor: Int) {
+        reports.remove(anchor)
+        val viewers = subscribers.retire(anchor)
+        if (viewers.isNotEmpty()) clearViewers(anchor, viewers)
+    }
     private fun clearViewers(anchor: Int, viewers: Collection<UUID>) {
         val packet = WrapperPlayServerPluginMessage(CLEAR, ByteBuffer.allocate(4).putInt(anchor).array())
         viewers.forEach { id ->
             Bukkit.getPlayer(id)?.let { PacketEvents.getAPI().playerManager.sendPacketSilently(it, packet) }
         }
     }
-
-    // Same-world respawns keep the client level. Retain membership so leaving range still sends CLEAR.
-    @EventHandler fun onWorld(event: PlayerChangedWorldEvent) = subscribers.forget(event.player.uniqueId)
+    private fun forget(id: UUID) {
+        subscribers.forget(id)
+        reports.values.forEach { it.remove(id) }
+    }
+    @EventHandler fun onWorld(event: PlayerChangedWorldEvent) = forget(event.player.uniqueId)
     @EventHandler fun onQuit(event: PlayerQuitEvent) {
+        buffering.remove(event.player.uniqueId)
+        forget(event.player.uniqueId)
+        monitoring.remove(event.player.uniqueId)
         clients.remove(event.player.uniqueId)
-        subscribers.forget(event.player.uniqueId)
     }
 
     fun shutdown() {
         subscribers.clear()
+        buffering.clear()
+        reports.clear()
+        monitoring.clear()
         clients.clear()
     }
 

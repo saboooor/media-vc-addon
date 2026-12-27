@@ -113,6 +113,46 @@ class PlaybackControlsTest {
         }
     }
 
+    @Test fun `resume and seek wait for transmitted audio regardless of the decoder position`() {
+        val decoder = Decoder()
+        val controls = PlaybackControls(initialPositionMs = 30_000)
+        controls.attach(decoder.player)
+        assertTrue(controls.position > 0L)
+        assertTrue(controls.awaitingAudio)
+        controls.togglePause()
+        assertFalse(controls.awaitingAudio)
+        controls.togglePause()
+        assertTrue(controls.awaitingAudio)
+        controls.frameSent(decoder.player, 30_000)
+        assertFalse(controls.awaitingAudio)
+        controls.seekTo(45_000)
+        assertTrue(controls.awaitingAudio)
+        controls.frameSent(decoder.player, 45_000)
+        assertFalse(controls.awaitingAudio)
+    }
+
+    @Test fun `screens follow voice sequence across late joins and invalidate timing at seek`() {
+        val decoder = Decoder()
+        val controls = PlaybackControls()
+        val ids = listOf(java.util.UUID.randomUUID(), java.util.UUID.randomUUID())
+        controls.attach(decoder.player)
+        assertNull(controls.videoTiming(30_000, ids))
+        controls.frameSent(decoder.player, 30_000, 1234)
+        val timing = controls.videoTiming(30_040, ids)!!
+        assertEquals(24_720L, timing.targetMs)
+        val bytes = java.nio.ByteBuffer.wrap(timing.encode(17, 42))
+        assertEquals(17, bytes.int)
+        assertEquals(42, bytes.int)
+        assertEquals(24_720L, bytes.long)
+        assertEquals(ids, List(2) { java.util.UUID(bytes.long, bytes.long) })
+        assertFalse(bytes.hasRemaining())
+        assertNull(controls.videoTiming(45_000, ids))
+        controls.seekTo(12_000)
+        assertNull(controls.videoTiming(12_000, ids))
+        controls.frameSent(decoder.player, 12_000, 1235)
+        assertEquals(24_700L, controls.videoTiming(12_000, ids)?.targetMs)
+    }
+
     @Test fun `background silence scan updates the ending without resetting transmitted playback`() {
         val decoder = Decoder()
         val controls = PlaybackControls()

@@ -1,6 +1,7 @@
 package ca.saboor.discs.screen
 
 import ca.saboor.discs.utils.cleanPlaybackDetail
+import ca.saboor.discs.utils.PlayerAudience
 import com.github.retrooper.packetevents.PacketEvents
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerMapData
 import java.awt.Color
@@ -27,8 +28,13 @@ import net.kyori.adventure.text.event.ClickEvent
 import net.kyori.adventure.text.format.NamedTextColor
 import net.kyori.adventure.text.format.TextDecoration
 import org.bukkit.Bukkit
-import org.bukkit.World
 import org.bukkit.entity.Player
+
+internal fun companionLink(value: String): String? = runCatching {
+    URI(value.trim()).takeIf {
+        it.scheme?.lowercase() in setOf("http", "https") && it.host != null && it.userInfo == null
+    }?.toASCIIString()
+}.getOrNull()
 
 class VideoPlayer(
     val screen: Screen,
@@ -55,6 +61,12 @@ class VideoPlayer(
     private val durationMs: Long = 0L,
     private val streamUrlProvider: ((width: Int, height: Int, fps: Int, startPositionMs: Long) -> String)? = null,
     private val sourceUrlForSeek: ((Long) -> String)? = null,
+    private val hasFfmpeg: Boolean = true,
+    companionDownloadUrl: String = "",
+    private val seekable: () -> Boolean = { false },
+    private val preroll: VideoPreroll? = null,
+    private val sync: AdaptiveSync = AdaptiveSync(false, 200, 75, 500),
+    private val videoTiming: ((Long) -> VideoTiming?)? = null,
 ) {
     @Volatile var hasRenderedFrame: Boolean = false
         private set
@@ -85,7 +97,14 @@ class VideoPlayer(
                 logger.info("Video on screen '${screen.name}' ${if (value) "paused" else "resumed"}")
             }
             paused.value = value
-            if (value) closeH264()
+            if (value) {
+                closeCompanionOutputs()
+                // Refill from the frozen position so no pictures sent ahead are lost on resume.
+                val position = playbackPositionMs?.invoke()
+                if (adaptive && seekable() && !isCurrentlyImage && position != null &&
+                    getNearbyPlayers().any(CompanionScreens::buffered)) restartPlayback(position)
+                else if (adaptive) CompanionScreens.resetTiming(anchor)
+            }
         }
 
     @Volatile
@@ -95,7 +114,7 @@ class VideoPlayer(
     private val playback = VideoPlaybackJobs(
         coroutineScope + Dispatchers.IO,
         interrupt = {
-            closeH264()
+            closeCompanionOutputs()
             process?.destroyForcibly()
         },
         onCompletion = { if (!stopped.get()) onCompletion?.invoke() }
@@ -112,13 +131,23 @@ class VideoPlayer(
     )
     private val mapScaler = RgbFrameScaler()
     private val parsedMapSizeLimit = CompanionResolution.parseMapSizeLimit(mapSizeLimit)
-    private var mapCanvas = ByteArray(0)
-    private val fallbackRgbEncoder = CompanionFrameEncoder()
+    private var mapLayout: MapFrameLayout? = null
     private val rows = screen.rows
     private val cols = screen.columns
 
-    // Lazily allocated tile buffers for vanilla map viewers (128x128 = 16,384 bytes per frame)
-    private val tileBuffers by lazy { Array(rows) { Array(cols) { ByteArray(16384) } } }
+    // One instance per immutable cover image. Video buffers are mutable and never use this cache.
+    private class Artwork {
+        var jpeg: ByteArray? = null
+        var mappedRevision: Int? = null
+    }
+    private var paletteRevision = 0
+
+    private class MapTile {
+        val colors = ByteArray(128 * 128)
+        val rgb = RgbTileCache()
+        val delta = MapTileDelta()
+    }
+    private val tiles = Array(rows) { arrayOfNulls<MapTile>(cols) }
 
     @Volatile private var configuredDitherStrength = ditherStrength.coerceIn(0, 32)
     @Volatile private var configuredDitherMode = ditherMode
@@ -143,26 +172,24 @@ class VideoPlayer(
         adaptiveDithering = distanceAdaptive
         if (changed) {
             activeDither = if (clamped > 0) OrderedMapDither(clamped, mode) else null
-            for (row in rgbTiles) for (tile in row) tile.invalidate()
+            paletteRevision++
+            for (row in tiles) for (tile in row) tile?.rgb?.invalidate()
         }
     }
 
     @Synchronized
     fun updateDitherStrength(strength: Int) = updateDithering(strength)
-    @Volatile private var h264Encoder: H264StreamEncoder? = null
-    private var h264Failed = false
-    private val rgbEncoder = CompanionFrameEncoder()
-    private val tileDeltas = Array(rows) { Array(cols) { MapTileDelta() } }
-    private val rgbTiles = Array(rows) { Array(cols) { RgbTileCache() } }
-    private val companionAnchor = screen.flatMapIds.firstOrNull()
-    private val companionRecipients = FrameRecipients<Player> { viewer ->
-        companionAnchor != null && CompanionScreens.subscribed(companionAnchor, viewer)
-    }
-    private fun canSendRgb(player: Player) = companionAnchor != null && CompanionScreens.available(companionAnchor, player)
+    private val normal = CompanionOutput(false)
+    private val ahead = CompanionOutput(true)
+    private val adaptive get() = sync.enabled && companionRgb && videoTiming != null && playbackPositionMs != null
+    private val anchor get() = screen.flatMapIds.first()
+    private fun canSendRgb(player: Player) = CompanionScreens.available(anchor, player)
+    private val generation = AtomicLong()
     private val promptedCompanionPlayers = ConcurrentHashMap.newKeySet<UUID>()
     private var audienceChecked = Long.MIN_VALUE
     private var cachedAudience: List<Player> = emptyList()
-    private var previousViewers: Map<UUID, Player> = emptyMap()
+    private var previousViewers: Set<PlayerAudience.ScreenSession> = emptySet()
+    private val mapRecipients = mutableSetOf<UUID>()
     private val mapViewers = ScreenMapViewers(screen.flatMapIds)
 
     internal fun isDisplayingMap(viewerId: UUID, mapId: Int): Boolean =
@@ -171,7 +198,7 @@ class VideoPlayer(
     @Volatile var displayedPositionMs: Long = 0L
         private set
 
-    fun start(startPositionMs: Long = 0L) = start(startPositionMs, false)
+    fun start(startPositionMs: Long = 0L) = start(startPositionMs, isPaused)
 
     internal fun start(startPositionMs: Long, initiallyPaused: Boolean) {
         if (stopped.get()) return
@@ -184,17 +211,26 @@ class VideoPlayer(
     }
 
     private fun restartPlayback(positionMs: Long) {
+        val version = generation.incrementAndGet()
+        val ticket = preroll?.ticket()
         displayedPositionMs = positionMs.coerceAtLeast(0)
         playback.restart {
-            h264Failed = false
+            if (adaptive) CompanionScreens.resetTiming(anchor)
             isCurrentlyImage = false
             var resumePositionMs = positionMs.coerceAtLeast(0)
             val recovery = VideoRecoveryPolicy()
             while (currentCoroutineContext().isActive && !stopped.get()) {
                 try {
                     awaitResume()
-                    runPlayback(resumePositionMs)
+                    while (seekable() && getNearbyPlayers().isEmpty()) {
+                        if (ticket != null) preroll.ready(ticket)
+                        delay(250)
+                        awaitResume()
+                    }
+                    runPlayback(resumePositionMs, ticket, version)
                     break
+                } catch (e: ResyncPlayback) {
+                    resumePositionMs = e.positionMs
                 } catch (e: StalledPlayback) {
                     resumePositionMs = playbackPositionMs?.invoke()?.coerceAtLeast(0) ?: e.positionMs
                     if (!recovery.allow(e.decodedDurationMs)) {
@@ -208,18 +244,18 @@ class VideoPlayer(
         }
     }
 
-    private suspend fun runPlayback(startPositionMs: Long) {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun runPlayback(startPositionMs: Long, ticket: Long?, version: Long) {
         if (sourceUrl.isBlank() && fallbackImageUrl.isNullOrBlank()) {
-            clearScreen()
             return
         }
 
-        val isImage = isImageUrl(sourceUrl)
-        val hasFfmpeg = isFFmpegAvailable(ffmpegPath)
+        val isImage = sourceUrl == fallbackImageUrl || isImageUrl(sourceUrl)
 
         logger.info("Screen '${screen.name}' playback check: source='${describeSource(sourceUrl)}', isImage=$isImage, hasFfmpeg=$hasFfmpeg, ffmpegPath='$ffmpegPath'")
 
         if (isImage || !hasFfmpeg) {
+            if (ticket != null) preroll?.ready(ticket)
             isCurrentlyImage = true
             val imgUrl = if (isImage) sourceUrl else fallbackImageUrl
             if (imgUrl != null) {
@@ -236,11 +272,11 @@ class VideoPlayer(
                 if (!warnedNoFfmpeg.getAndSet(true)) {
                     logger.warn("FFmpeg is not installed or accessible at '$ffmpegPath' and no image could be resolved for screen '${screen.name}'.")
                 }
-                clearScreen()
                 return
             }
         }
 
+        var artworkFallback: String? = null
         val isNetworkStream = sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://")
 
         // Decode at the companion target only when a negotiated companion client is viewing;
@@ -280,8 +316,7 @@ class VideoPlayer(
                 command.addAll(listOf("-allowed_extensions", "ALL"))
             }
         }
-        // Keep normal probing and decoder filtering for original Jellyfin files. Bounded
-        // a two-frame handoff keeps reads separate from presentation without a deep queue.
+        // Keep normal probing and decoder filtering for original Jellyfin files.
         command.addAll(decoderInputOptions())
         command.add("-i")
         command.add(seekProxy?.url ?: activeSourceUrl)
@@ -291,7 +326,7 @@ class VideoPlayer(
         // Drop surplus source frames before scaling and padding.
         val audioClock = playbackPositionMs
         val frameTimes = Channel<Long>(Channel.UNLIMITED)
-        val filter = videoFilter(fps, activeVideoSize.width, activeVideoSize.height, activeVideoSize.width != totalWidth || activeVideoSize.height != totalHeight)
+        val filter = videoFilter(fps, activeVideoSize.width, activeVideoSize.height)
         // With linked audio, pace by decoded frame timestamps rather than a second wall clock.
         command.add((if (audioClock != null) filter.removeSuffix(",realtime") else filter) + ",showinfo=checksum=0")
         // Raw RGB needs no frame-threaded encoder queue; flush each frame to the renderer.
@@ -311,9 +346,11 @@ class VideoPlayer(
         var framesDelivered = 0L
         val decodedFrames = AtomicLong()
         val firstDecodedAtNanos = AtomicLong()
+        val demand = VideoDemand()
         var lastLagWarning: Long? = null
         var watchdogJob: Job? = null
         var decoderJob: Job? = null
+        var advanceJob: Job? = null
         // Allow initial container probing / keyframe seek up to 30s before the first frame arrives;
         // once decoding starts, enforce a 15s per-frame read timeout.
         val readMonitor = VideoReadMonitor(TimeUnit.SECONDS.toNanos(30))
@@ -369,7 +406,6 @@ class VideoPlayer(
             // Probing/decoder initialization may block before showinfo reports the first size.
             // Include that wait in recovery instead of leaving a silent black screen forever.
             readMonitor.beginRead(System.nanoTime())
-            var decodeBuffer: VideoDecodeBuffer? = null
             watchdogJob = coroutineScope.launch(Dispatchers.IO) {
                 while (isActive && proc.isAlive && !stopped.get()) {
                     delay(1000L)
@@ -378,9 +414,8 @@ class VideoPlayer(
                         logger.warn("Video frame rendering or packet delivery has blocked for 15 seconds " +
                             "on screen '${screen.name}'; frame delivery has not completed")
                     }
-                    // When the decode-ahead buffer is full or presentation is waiting for audio sync,
-                    // FFmpeg's stdout pipe is intentionally backpressured; do not count that as a decoder stall.
-                    val intentionallyWaiting = isPaused || waitingForPresentation.get() || decodeBuffer?.waitingForBuffer == true
+                    // Pool waits happen outside beginRead/endRead and never start the read timer.
+                    val intentionallyWaiting = isPaused || waitingForPresentation.get()
                     if (readMonitor.isStalled(System.nanoTime(), intentionallyWaiting) &&
                         stalled.compareAndSet(false, true)) {
                         val details = ffmpegDiagnostics(stderrLines, sourceUrl)
@@ -411,7 +446,9 @@ class VideoPlayer(
                         if (!ok) null else {
                             val relativeMs = frameTimes.receiveCatching().getOrNull()
                                 ?: throw IOException("Missing video frame timestamp")
-                            decodedFrames.incrementAndGet()
+                            val count = decodedFrames.incrementAndGet()
+                            if (ticket != null && preroll?.waiting() == true &&
+                                (count >= buffer.capacity || relativeMs >= maxOf(300, sync.initial))) preroll.ready(ticket)
                             if (first) {
                                 firstDecodedAtNanos.set(System.nanoTime())
                                 first = false
@@ -423,7 +460,21 @@ class VideoPlayer(
                 }
             }
 
-            for (frame in buffer.frames) {
+            // Keep the normal map/subtitle clock intact. Only opted-in clients get early
+            // frames. With no legacy viewers, release large RGB48 buffers immediately.
+            val prepared = Channel<Prepared>(24)
+            advanceJob = CoroutineScope(currentCoroutineContext()).launch(Dispatchers.IO) {
+                try {
+                    val deliveryAhead = AdvanceDelivery(version, outputSize, colorInfoReady)
+                    for (raw in buffer.frames) {
+                        val frame = deliveryAhead.prepare(raw)
+                        if (frame.raw == null) buffer.release(raw)
+                        prepared.send(frame)
+                    }
+                    prepared.close()
+                } catch (e: Exception) { prepared.close(e) }
+            }
+            for (frame in prepared) {
                 try {
                     awaitResume()
                     currentCoroutineContext().ensureActive()
@@ -454,7 +505,7 @@ class VideoPlayer(
                         currentCoroutineContext().ensureActive()
                         if (stopped.get()) break
                         val audioMs = audioClock() ?: 0L
-                        when (VideoAudioSync.delivery(videoMs, audioMs) { buffer.hasQueuedFrames }) {
+                        when (VideoAudioSync.delivery(videoMs, audioMs) { prepared.hasReplacement() }) {
                             VideoAudioSync.Delivery.SHOW -> Unit
                             VideoAudioSync.Delivery.DROP -> continue
                             VideoAudioSync.Delivery.SHOW_LATE -> {
@@ -477,37 +528,46 @@ class VideoPlayer(
                     renderMonitor.beginRead(System.nanoTime())
                     try {
                         val nearbyPlayers = getNearbyPlayers()
+                        val hasRgb = companionRgb && nearbyPlayers.any(::canSendRgb)
+                        if (seekable() && demand.shouldReopen(nearbyPlayers.isEmpty(),
+                                usingHighResolution && !hasRgb && videoSize != mapVideoSize, System.nanoTime())) {
+                            throw ResyncPlayback(videoMs)
+                        }
                         if (nearbyPlayers.isEmpty()) {
                             // Drain decoded frames to preserve timing, but do no color/render work.
                             sliceAndSend(rawFrameBuffer, nearbyPlayers, outputSize.width, outputSize.height)
                             continue
                         }
                         promptForCompanion(nearbyPlayers)
-                        if (!usingHighResolution && companionRgb &&
-                            (videoSize.width != totalWidth || videoSize.height != totalHeight) &&
-                            nearbyPlayers.any(::canSendRgb)) {
+                        if (!usingHighResolution && hasRgb && videoSize != mapVideoSize) {
                             restartPlayback(videoMs)
                             return
                         }
 
+                        if (frame.raw == null) {
+                            mapViewers.updatePlayers(nearbyPlayers)
+                            previousViewers = emptySet()
+                            framesDelivered++
+                            continue
+                        }
                         val mapper = toneMapper ?: VideoToneMapper(colorInfoReady.await().also { color ->
                             if (color.transfer != VideoTransfer.SDR) {
                                 logger.info("Screen '${screen.name}': tone mapping ${color.transfer} HDR to SDR")
                             }
                         }).also { toneMapper = it }
-                        mapper.convert(frame.pixels, rawFrameBuffer)
-                        sliceAndSend(rawFrameBuffer, nearbyPlayers, outputSize.width, outputSize.height)
+                        mapper.convert(frame.raw.pixels, rawFrameBuffer)
+                        sliceAndSend(rawFrameBuffer, nearbyPlayers, outputSize.width, outputSize.height, frame.sent)
                         if (++framesDelivered == 1L) logger.info("Screen '${screen.name}': first video frame delivered " +
                             "to ${nearbyPlayers.size} viewer(s) at ${videoMs}ms (${outputSize.width}x${outputSize.height})")
                     } finally {
                         renderMonitor.endRead()
                     }
-                } finally { buffer.release(frame) }
+                } finally { frame.raw?.let(buffer::release) }
             }
 
             currentCoroutineContext().ensureActive()
             if (!stopped.get() && isNetworkStream && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
-                withTimeoutOrNull(2000L) { stderrJob?.join() }
+                withTimeoutOrNull(2000L) { stderrJob.join() }
                 val details = ffmpegDiagnostics(stderrLines, sourceUrl)
                 val exit = if (!proc.isAlive) runCatching { proc.exitValue() }.getOrNull() else null
                 logger.warn("Video stream ended early on screen '${screen.name}' at ${lastFrameTimestampMs}ms " +
@@ -534,12 +594,9 @@ class VideoPlayer(
                 val err = ffmpegDiagnostics(stderrLines, sourceUrl)
                 if (fallbackImageUrl != null) {
                     logger.warn("FFmpeg failed to produce video frames for screen '${screen.name}' (exit code: $exitCode). Stderr:\n$err\nFalling back to track artwork/thumbnail.")
-                    isCurrentlyImage = true
-                    renderImagePlayback(fallbackImageUrl)
-                    return
+                    artworkFallback = fallbackImageUrl
                 } else {
                     logger.warn("FFmpeg failed to produce video frames for screen '${screen.name}' (exit code: $exitCode). Stderr:\n$err")
-                    clearScreen()
                     return
                 }
             }
@@ -551,20 +608,11 @@ class VideoPlayer(
             if (!currentCoroutineContext().isActive || stopped.get()) return
             if (stalled.get()) throw StalledPlayback(lastFrameTimestampMs,
                 decodedDurationMs = (lastFrameTimestampMs - effectiveStartMs).coerceAtLeast(0))
-            if (e is java.io.IOException && (e.message?.contains("Cannot run program") == true || e.message?.contains("error: 2") == true || e.message?.contains("error: 13") == true)) {
-                ffmpegCache[ffmpegPath] = false
+            if (proc == null && e is IOException) {
                 if (!warnedNoFfmpeg.getAndSet(true)) {
                     logger.warn("FFmpeg failed to execute: ${cleanPlaybackDetail(e.message.orEmpty())}. Video streaming is disabled; displaying track artwork/thumbnail instead.")
                 }
-                val fallback = if (isImage) sourceUrl else fallbackImageUrl
-                if (fallback != null) {
-                    isCurrentlyImage = true
-                    renderImagePlayback(fallback)
-                    return
-                } else {
-                    clearScreen()
-                    return
-                }
+                artworkFallback = fallbackImageUrl
             } else if (isNetworkStream && e is IOException && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
                 logger.warn("Video input interrupted on screen '${screen.name}' at ${lastFrameTimestampMs}ms; reopening stream (${e.javaClass.simpleName})")
                 throw StalledPlayback(lastFrameTimestampMs, "video input interrupted",
@@ -574,9 +622,11 @@ class VideoPlayer(
                     cleanPlaybackDetail(e.message.orEmpty()) + e.stackTrace.joinToString("\n\tat ", prefix = "\n\tat "))
             }
         } finally {
-            closeH264()
+            advanceJob?.cancel()
+            closeCompanionOutputs()
             watchdogJob?.cancel()
             decoderJob?.cancel()
+            if (ticket != null) preroll?.ready(ticket)
             val p = proc
             if (p != null) {
                 // Inspect the exit BEFORE cleanup kills a still-running process. A seek cancels
@@ -592,6 +642,12 @@ class VideoPlayer(
             seekProxy?.close()
             if (process === proc) process = null
         }
+        artworkFallback?.let {
+            currentCoroutineContext().ensureActive()
+            if (stopped.get() || generation.get() != version) return
+            isCurrentlyImage = true
+            renderImagePlayback(it)
+        }
     }
 
     private class StalledPlayback(val positionMs: Long, reason: String = "video frame read stalled",
@@ -599,7 +655,7 @@ class VideoPlayer(
     private class ResyncPlayback(val positionMs: Long) : IOException("Video resynchronizing with audio")
 
     private suspend fun renderImagePlayback(imgUrl: String) {
-        closeH264()
+        closeCompanionOutputs()
         val imgWidth = videoSize.width
         val imgHeight = videoSize.height
         val rawFrameBuffer = ByteArray(imgWidth * imgHeight * 3)
@@ -608,21 +664,20 @@ class VideoPlayer(
         }
 
         if (!loaded) {
-            clearScreen()
             return
         }
 
         // The player may have paused while the image was downloading.
         awaitResume()
         hasRenderedFrame = true
-        val initialPlayers = getNearbyPlayers()
-        sliceAndSend(rawFrameBuffer, initialPlayers, imgWidth, imgHeight)
+        val artwork = Artwork()
+        sliceAndSend(rawFrameBuffer, getNearbyPlayers(), imgWidth, imgHeight, artwork = artwork)
 
         while (!stopped.get() && currentCoroutineContext().isActive) {
             delay(1000L)
             awaitResume()
             val nearbyPlayers = getNearbyPlayers()
-            sliceAndSend(rawFrameBuffer, nearbyPlayers, imgWidth, imgHeight)
+            sliceAndSend(rawFrameBuffer, nearbyPlayers, imgWidth, imgHeight, artwork = artwork)
         }
     }
 
@@ -687,81 +742,119 @@ class VideoPlayer(
         }
     }
 
+    @Volatile internal var hasViewers = false
+        private set
+    @Volatile internal var audienceChanged: (() -> Unit)? = null
+
     @Synchronized
     private fun getNearbyPlayers(): List<Player> {
         val now = System.nanoTime()
         if (audienceChecked == Long.MIN_VALUE || now - audienceChecked >= 250_000_000L) {
             val screenRadius = kotlin.math.hypot(cols.toDouble(), rows.toDouble()) * 0.5
-            cachedAudience = ca.saboor.discs.utils.PlayerAudience.nearby(
+            val previous = cachedAudience
+            cachedAudience = PlayerAudience.nearby(
                 screen.worldName, screen.centerX, screen.centerY, screen.centerZ, maxDistance.toDouble() + screenRadius)
-            if (companionRgb && companionAnchor != null) CompanionScreens.retainViewers(companionAnchor, cachedAudience)
+            if (previous.isNotEmpty() && !stopped.get()) {
+                val current = cachedAudience.mapTo(HashSet()) { it.uniqueId }
+                for (player in previous) if (player.uniqueId !in current) {
+                    mapRecipients.remove(player.uniqueId)
+                    CompanionScreens.leave(anchor, player.uniqueId)
+                }
+            }
             audienceChecked = now
         }
-        return cachedAudience.filter(ca.saboor.discs.utils.PlayerAudience::canReceiveScreen)
+        val viewers = cachedAudience.filter(PlayerAudience::canReceiveScreen)
+        if (hasViewers != viewers.isNotEmpty()) {
+            hasViewers = viewers.isNotEmpty()
+            audienceChanged?.invoke()
+        }
+        return viewers
+    }
+
+    private data class Prepared(val timestampMs: Long, val raw: VideoDecodeBuffer.Frame?, val sent: Set<UUID>)
+
+    /** One producer per playback. Conversion buffers are private to the advance path. */
+    private inner class AdvanceDelivery(
+        val version: Long,
+        val size: CompanionResolution.Size,
+        val color: Deferred<VideoColorInfo>,
+    ) {
+        private var mapper: VideoToneMapper? = null
+        private var rgb: ByteArray? = null
+
+        suspend fun prepare(raw: VideoDecodeBuffer.Frame): Prepared {
+            val time = raw.timestampMs
+            val normalFrame = Prepared(time, raw, emptySet())
+            if (!adaptive) return normalFrame
+            val viewers = getNearbyPlayers()
+            val leads = viewers.filter(::canSendRgb).associateWith { CompanionScreens.lead(anchor, it, sync) }
+            val lead = leads.values.maxOrNull() ?: 0
+            if (lead == 0) return normalFrame
+
+            // Buffered clients share one encode. Each times presentation against its own audio.
+            while (generation.get() == version) {
+                val position = playbackPositionMs?.invoke()
+                if (position == null || isPaused) {
+                    delay(10)
+                    continue
+                }
+                val timing = videoTiming?.invoke(time)
+                val remaining = (timing?.leadMs?.toLong() ?: (time - position)) - lead
+                if (remaining <= 0) break
+                delay(remaining.coerceAtMost(30))
+            }
+            val context = currentCoroutineContext()
+            context.ensureActive()
+            if (generation.get() != version) throw CancellationException("Playback replaced")
+            val timing = videoTiming?.invoke(time) ?: return normalFrame
+            if (timing.leadMs < -200) return normalFrame
+            val target = rgb ?: ByteArray(size.width * size.height * 3).also { rgb = it }
+            val converter = mapper ?: VideoToneMapper(color.await()).also { mapper = it }
+            converter.convert(raw.pixels, target)
+            val recipients = leads.filterValues { it > 0 }.keys.toList()
+            synchronized(this@VideoPlayer) {
+                context.ensureActive()
+                if (isPaused || stopped.get() || generation.get() != version ||
+                    !ahead.send(target, recipients, size.width, size.height, timing)) return normalFrame
+            }
+            val retained = raw.takeUnless { recipients.size == viewers.size && recipients.all { CompanionScreens.subscribed(anchor, it) } }
+            return Prepared(time, retained, recipients.filter { CompanionScreens.subscribed(anchor, it) }.mapTo(HashSet()) { it.uniqueId })
+        }
     }
 
     @Synchronized
-    private fun sliceAndSend(sourceFrame: ByteArray, players: List<Player>, width: Int = totalWidth, height: Int = totalHeight) {
+    private fun sliceAndSend(sourceFrame: ByteArray, players: List<Player>, width: Int = totalWidth, height: Int = totalHeight, sent: Set<UUID> = emptySet(), artwork: Artwork? = null) {
         if (stopped.get()) return
-        mapViewers.update(players.map { it.uniqueId })
+        mapViewers.updatePlayers(players)
         if (players.isEmpty()) {
-            closeH264()
-            previousViewers = emptyMap()
-            companionRecipients.clear()
+            closeCompanionOutputs()
+            previousViewers = emptySet()
             return
         }
-        var rgbDelivered = false
-
-        val capable = if (companionRgb) players.filter(::canSendRgb) else emptyList()
-        if (capable.isEmpty()) {
-            // An idle encoder would report a stall when a slot becomes available again.
-            closeH264()
-            companionRecipients.clear()
-        } else {
-            try {
-                if (companionCodec.equals("h264", true) && !isCurrentlyImage && !h264Failed) {
-                    var encoder = h264Encoder
-                    if (encoder == null || encoder.width != width || encoder.height != height || encoder.fps != fps) {
-                        closeH264()
-                        // Independent frames let overloaded/returning clients recover immediately,
-                        // rather than displaying only the once-per-second keyframes.
-                        encoder = H264StreamEncoder(ffmpegPath, width, height, fps, companionBitrateKbps,
-                            keyframeInterval = 1) { source, number, data, key, _ ->
-                            sendH264(source, number, data, key)
-                        }
-                        h264Encoder = encoder
-                    }
-                    if (encoder.submit(sourceFrame)) rgbDelivered = true
-                    else { h264Failed = true; closeH264(); logger.warn("H.264 encoding unavailable; using JPEG for screen '${screen.name}'") }
-                }
-                if (!rgbDelivered) {
-                    val jpeg = try { rgbEncoder.encode(sourceFrame, width, height, companionQuality) }
-                    catch (_: IllegalArgumentException) {
-                        fallbackRgbEncoder.encode(
-                            mapScaler.scale(sourceFrame, width, height, totalWidth, totalHeight),
-                            totalWidth,
-                            totalHeight,
-                            companionQuality
-                        )
-                    }
-                    val recipients = companionRecipients.select(jpeg, capable, System.nanoTime())
-                    if (recipients.isNotEmpty()) CompanionScreens.frame(screen, jpeg, recipients)
-                    rgbDelivered = true
-                }
-            } catch (e: Exception) {
-                h264Failed = true; closeH264()
-                // A stale RGB texture would cover the palette fallback.
-                companionAnchor?.let(CompanionScreens::clear)
-                logger.debug("RGB screen encoding failed; palette fallback remains available", e)
-            }
-        }
-
-        // An asynchronous encoder can lose the last slot to another screen before its first frame.
-        val mapPlayers = if (rgbDelivered && companionAnchor != null) {
-            players.filterNot { CompanionScreens.subscribed(companionAnchor, it) }
-        } else players
+        val remaining = players.filterNot { it.uniqueId in sent }
+        val capable = if (companionRgb) remaining.filter(::canSendRgb) else emptyList()
+        val timing = if (isCurrentlyImage) null else videoTiming?.invoke(displayedPositionMs)
+        val rgbDelivered = capable.isNotEmpty() && normal.send(sourceFrame, capable, width, height, timing, artwork)
+        val mapPlayers = if (rgbDelivered) remaining.filterNot { CompanionScreens.subscribed(anchor, it) } else remaining
         if (mapPlayers.isEmpty()) {
-            previousViewers = emptyMap()
+            previousViewers = emptySet()
+            return
+        }
+        mapPlayers.mapTo(mapRecipients) { it.uniqueId }
+        val sessions = HashSet<PlayerAudience.ScreenSession>(mapPlayers.size)
+        val (existingViewers, newViewers) = mapPlayers.partition { player ->
+            val session = PlayerAudience.session(player) ?: return@partition false
+            sessions.add(session)
+            session in previousViewers
+        }
+        if (artwork?.mappedRevision == paletteRevision) {
+            // The tiles already hold the full palette image. Only new levels need a copy.
+            if (newViewers.isNotEmpty()) for (r in 0 until rows) for (c in 0 until cols) {
+                val id = screen.mapIds.getOrNull(r)?.getOrNull(c) ?: continue
+                val tile = tiles[r][c]
+                sendMapTile(id, if (tile == null) blankTile else MapTileRegion(0, 0, 128, 128, tile.colors.copyOf()), newViewers)
+            }
+            previousViewers = sessions
             return
         }
         val currentDither = activeDither
@@ -774,7 +867,7 @@ class VideoPlayer(
                 previousStrength
             } else {
                 val minDistance = mapPlayers.minOfOrNull { player ->
-                    val v = ca.saboor.discs.utils.PlayerAudience.viewer(player.uniqueId)
+                    val v = PlayerAudience.viewer(player.uniqueId)
                     if (v != null) screen.distanceTo(v.x, v.y, v.z) else 0.0
                 } ?: 0.0
                 val target = OrderedMapDither.adaptiveStrength(
@@ -788,7 +881,7 @@ class VideoPlayer(
         } else {
             configuredDitherStrength
         }
-        // Do not invalidate rgbTiles on automatic distance changes: invalidating all tiles
+        // Do not invalidate RGB tiles on automatic distance changes: invalidating all tiles
         // forces a full-screen 16 KiB/tile packet burst that saturates the client's connection.
         val dither = if (effectiveStrength <= 0) {
             activeDither = null
@@ -798,19 +891,28 @@ class VideoPlayer(
         } else {
             currentDither
         }
-        val rawFrame = mapFrame(sourceFrame, width, height)
-        val (existingViewers, newViewers) = mapPlayers.partition { previousViewers[it.uniqueId] === it }
+        val layout = mapLayout?.takeIf { it.sourceWidth == width && it.sourceHeight == height }
+            ?: MapFrameLayout(width, height, cols, rows, parsedMapSizeLimit).also { mapLayout = it }
+        val rawFrame = layout.scale(sourceFrame, mapScaler)
         for (r in 0 until rows) {
             val startY = r * 128
             for (c in 0 until cols) {
                 val startX = c * 128
                 val mapId = screen.mapIds.getOrNull(r)?.getOrNull(c) ?: continue
-                val tileBuffer = tileBuffers[r][c]
-
-                val rgbChanged = rgbTiles[r][c].update(rawFrame, totalWidth, startX, startY)
+                if (!layout.contains(c, r)) {
+                    val recipients = if (tiles[r][c] != null) mapPlayers else newViewers
+                    tiles[r][c] = null
+                    if (recipients.isNotEmpty()) sendMapTile(mapId, blankTile, recipients)
+                    continue
+                }
+                val tile = tiles[r][c] ?: MapTile().also { tiles[r][c] = it }
+                val tileBuffer = tile.colors
+                val localX = startX - layout.left
+                val localY = startY - layout.top
+                val rgbChanged = tile.rgb.update(rawFrame, layout.width, localX, localY)
                 if (rgbChanged) for (y in 0 until 128) {
                     val globalY = startY + y
-                    val rowOffset = (globalY * totalWidth + startX) * 3
+                    val rowOffset = ((localY + y) * layout.width + localX) * 3
                     val tileRowOffset = y * 128
                     for (x in 0 until 128) {
                         val p = rowOffset + x * 3
@@ -823,7 +925,7 @@ class VideoPlayer(
 
                 }
 
-                val changed = if (rgbChanged) tileDeltas[r][c].update(tileBuffer) else null
+                val changed = if (rgbChanged) tile.delta.update(tileBuffer) else null
                 // New and returning viewers need a complete tile, even if nothing changed.
                 if (newViewers.isNotEmpty()) {
                     val full = if (changed?.width == 128 && changed.height == 128) changed
@@ -833,7 +935,17 @@ class VideoPlayer(
                 if (changed != null && existingViewers.isNotEmpty()) sendMapTile(mapId, changed, existingViewers)
             }
         }
-        previousViewers = mapPlayers.associateBy { it.uniqueId }
+        previousViewers = sessions
+        artwork?.mappedRevision = paletteRevision
+    }
+
+    private val downloadButton by lazy {
+        companionLink(companionDownloadUrl)?.let { link ->
+            Component.text("[ DOWNLOAD SCREEN COMPANION ]", NamedTextColor.AQUA)
+                .decorate(TextDecoration.BOLD)
+                .decorate(TextDecoration.UNDERLINED)
+                .clickEvent(ClickEvent.openUrl(link))
+        } ?: Component.empty()
     }
 
     private fun promptForCompanion(players: List<Player>) {
@@ -853,35 +965,10 @@ class VideoPlayer(
                         "Install the Fabric Screen Companion to view the complete screen at full size.\n",
                         NamedTextColor.WHITE
                     ))
-                    .append(
-                        Component.text("[ DOWNLOAD SCREEN COMPANION ]", NamedTextColor.AQUA)
-                            .decorate(TextDecoration.BOLD)
-                            .decorate(TextDecoration.UNDERLINED)
-                            .clickEvent(ClickEvent.openUrl(COMPANION_DOWNLOAD_URL))
-                    )
+                    .append(downloadButton)
                     .append(Component.text("\n", NamedTextColor.GRAY))
             )
         }
-    }
-
-    private fun mapFrame(sourceFrame: ByteArray, width: Int, height: Int): ByteArray {
-        val limit = parsedMapSizeLimit ?: return mapScaler.scale(sourceFrame, width, height, totalWidth, totalHeight)
-        val boxWidth = minOf(limit.columns, cols) * 128
-        val boxHeight = minOf(limit.rows, rows) * 128
-        val content = CompanionResolution.fitWithin(width, height, boxWidth, boxHeight)
-        val scaled = mapScaler.scale(sourceFrame, width, height, content.width, content.height)
-        if (mapCanvas.size != totalWidth * totalHeight * 3) mapCanvas = ByteArray(totalWidth * totalHeight * 3)
-        java.util.Arrays.fill(mapCanvas, 0)
-        val offsetX = (totalWidth - content.width) / 2
-        val offsetY = (totalHeight - content.height) / 2
-        for (y in 0 until content.height) {
-            System.arraycopy(
-                scaled, y * content.width * 3,
-                mapCanvas, ((offsetY + y) * totalWidth + offsetX) * 3,
-                content.width * 3
-            )
-        }
-        return mapCanvas
     }
 
     private fun sendMapTile(mapId: Int, region: MapTileRegion, viewers: List<Player>) {
@@ -891,60 +978,118 @@ class VideoPlayer(
         )
         val playerManager = PacketEvents.getAPI().playerManager
         for (player in viewers) {
-            if (ca.saboor.discs.utils.PlayerAudience.canReceiveScreen(player))
+            if (PlayerAudience.canReceiveScreen(player))
                 playerManager.sendPacketSilently(player, packet)
         }
     }
 
-    @Synchronized
-    private fun sendH264(encoder: H264StreamEncoder, number: Int, data: ByteArray, keyframe: Boolean) {
-        if (stopped.get() || h264Encoder !== encoder || !isPlaying || isPaused) return
-        val viewers = getNearbyPlayers().filter(::canSendRgb)
-        if (viewers.isNotEmpty()) CompanionScreens.frame(screen, data, viewers, 1,
-            encoder.encodedWidth, encoder.encodedHeight, encoder.streamId, number, keyframe)
-    }
+    // Separate encoders only when old and buffered companions watch together.
+    private inner class CompanionOutput(val early: Boolean) {
+        @Volatile private var active: H264StreamEncoder? = null
+        var failed = false
+        private val recipientsCache = FrameRecipients<Player> { CompanionScreens.subscribed(anchor, it) }
+        private val fallbackScaler = RgbFrameScaler()
+        private val rgbEncoder = CompanionFrameEncoder()
+        private val fallbackRgbEncoder = CompanionFrameEncoder()
 
-    private fun closeH264() { val old = h264Encoder; h264Encoder = null; old?.close() }
-
-    @Synchronized
-    fun clearScreen() {
-        companionRecipients.clear()
-        audienceChecked = Long.MIN_VALUE
-        mapViewers.update(emptyList())
-        // The companion releases the entire texture and all its tiles by anchor.
-        companionAnchor?.let(CompanionScreens::clear)
-        val players = getNearbyPlayers()
-        if (players.isEmpty()) return
-
-        val playerManager = PacketEvents.getAPI().playerManager
-        val blankBuffer = ByteArray(16384)
-        MapPaletteLookup.fillBlank(blankBuffer)
-
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                val mapId = screen.mapIds.getOrNull(r)?.getOrNull(c) ?: continue
-                val packet = WrapperPlayServerMapData(
-                    mapId,
-                    0.toByte(),
-                    false,
-                    false,
-                    emptyList(),
-                    128,
-                    128,
-                    0,
-                    0,
-                    blankBuffer
-                )
-                for (player in players) {
-                    if (ca.saboor.discs.utils.PlayerAudience.canReceiveScreen(player))
-                        playerManager.sendPacketSilently(player, packet)
+        fun send(sourceFrame: ByteArray, capable: List<Player>, width: Int, height: Int, timing: VideoTiming?, artwork: Artwork? = null): Boolean {
+            try {
+                if (companionCodec.equals("h264", true) && !isCurrentlyImage && !failed) {
+                    var encoder = active
+                    if (encoder == null || encoder.width != width || encoder.height != height || encoder.fps != fps) {
+                        close()
+                        // Independent frames let overloaded/returning clients recover immediately,
+                        // rather than displaying only the once-per-second keyframes.
+                        encoder = H264StreamEncoder(ffmpegPath, width, height, fps, companionBitrateKbps,
+                            keyframeInterval = 1, output = ::sendH264)
+                        active = encoder
+                    }
+                    if (encoder.submit(sourceFrame, timing)) return true
+                    failed = true
+                    close()
+                    logger.warn("H.264 encoding unavailable, using JPEG for screen '${screen.name}'")
                 }
+                val jpeg = artwork?.jpeg ?: try { rgbEncoder.encode(sourceFrame, width, height, companionQuality) }
+                catch (_: IllegalArgumentException) {
+                    fallbackRgbEncoder.encode(
+                        fallbackScaler.scale(sourceFrame, width, height, mapVideoSize.width, mapVideoSize.height),
+                        mapVideoSize.width,
+                        mapVideoSize.height,
+                        companionQuality
+                    )
+                }
+                if (artwork != null && artwork.jpeg == null) {
+                    artwork.jpeg = jpeg
+                    rgbEncoder.close()
+                    fallbackRgbEncoder.close()
+                }
+                val recipients = recipientsCache.select(jpeg, capable, System.nanoTime())
+                if (recipients.isNotEmpty()) CompanionScreens.frame(screen, jpeg, recipients, timing = timing, early = early)
+                return true
+            } catch (e: Exception) {
+                failed = true
+                close()
+                logger.debug("RGB screen encoding failed; palette fallback remains available", e)
+                return false
             }
+        }
+
+        private fun sendH264(encoder: H264StreamEncoder, number: Int, data: ByteArray, keyframe: Boolean, timing: VideoTiming?) {
+            synchronized(this@VideoPlayer) {
+                if (stopped.get() || active !== encoder || !isPlaying || isPaused) return
+                val viewers = getNearbyPlayers().filter {
+                    canSendRgb(it) &&
+                        (adaptive && timing != null && timing.leadMs >= -200 && CompanionScreens.lead(anchor, it, sync) > 0) == early
+                }
+                if (viewers.isNotEmpty()) CompanionScreens.frame(screen, data, viewers, 1,
+                    encoder.encodedWidth, encoder.encodedHeight, encoder.streamId, number, keyframe, timing, early)
+            }
+        }
+
+        fun close() {
+            val old = active
+            active = null
+            old?.close()
+            rgbEncoder.close()
+            fallbackRgbEncoder.close()
+            recipientsCache.clear()
         }
     }
 
+    @Synchronized private fun closeCompanionOutputs() { normal.close(); ahead.close() }
+
+    @Synchronized
+    fun clearScreen() = clearScreen(false)
+
+    @Synchronized
+    private fun clearScreen(onlyRecipients: Boolean) {
+        audienceChecked = Long.MIN_VALUE
+        mapViewers.update(emptyList())
+        // Also release overrides held by clients that have already left viewing range.
+        if (screen.flatMapIds.isEmpty()) return
+        CompanionScreens.clear(anchor)
+        if (onlyRecipients && mapRecipients.isEmpty()) return
+        val players = getNearbyPlayers().filter { !onlyRecipients || it.uniqueId in mapRecipients }
+        mapRecipients.clear()
+        if (players.isEmpty()) return
+
+        for (mapId in screen.flatMapIds) sendMapTile(mapId, blankTile, players)
+    }
+
     companion object {
-        private const val COMPANION_DOWNLOAD_URL = "https://drive.proton.me/urls/B1Q1P4K464#y310qg8itvhl"
+        private val blankTile by lazy {
+            MapTileRegion(0, 0, 128, 128, ByteArray(128 * 128).also { MapPaletteLookup.fillBlank(it) })
+        }
+
+        internal fun isImageUrl(url: String): Boolean {
+            if (url.isBlank()) return false
+            val lower = url.lowercase(Locale.ROOT)
+            return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                    lower.endsWith(".webp") || lower.endsWith(".bmp") || lower.endsWith(".gif") ||
+                    lower.contains("/vi/") || lower.contains("ytimg.com") ||
+                    lower.contains("googleusercontent.com") || lower.contains("ggpht.com")
+        }
+
         internal fun chooseUserAgent(url: String, fallback: String = "Mozilla/5.0"): String = when {
             url.contains("c=TVHTML5") -> "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
             url.contains("c=ANDROID") -> "com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip"
@@ -971,11 +1116,9 @@ class VideoPlayer(
         internal fun rawVideoOutputOptions(): List<String> =
             listOf("-fps_mode", "passthrough", "-threads:v", "1", "-flush_packets", "1")
 
-        internal fun videoFilter(fps: Int, width: Int, height: Int, preventUpscale: Boolean = false): String {
-            val scale = if (preventUpscale) "scale='min(iw,$width)':'min(ih,$height)':force_original_aspect_ratio=decrease,"
-                else "scale=$width:$height:force_original_aspect_ratio=decrease,"
-            val pad = if (preventUpscale) "pad=w='max(iw,ceil(ih*$width/$height))':h='max(ih,ceil(iw*$height/$width))':x=(ow-iw)/2:y=(oh-ih)/2:color=black"
-                else "pad=$width:$height:(ow-iw)/2:(oh-ih)/2:black"
+        internal fun videoFilter(fps: Int, width: Int, height: Int): String {
+            val scale = "scale='min(iw,$width)':'min(ih,$height)':force_original_aspect_ratio=decrease,"
+            val pad = "pad=w='max(iw,ceil(ih*$width/$height))':h='max(ih,ceil(iw*$height/$width))':x=(ow-iw)/2:y=(oh-ih)/2:color=black"
             return "fps='if(gt(source_fps,0),min(source_fps,$fps),$fps)',$scale$pad,realtime"
         }
 
@@ -1004,28 +1147,19 @@ class VideoPlayer(
         private val progressLine = Regex("[a-zA-Z0-9_]+=.*")
         private val logger = org.slf4j.LoggerFactory.getLogger("VideoPlayer")
         private val warnedNoFfmpeg = AtomicBoolean(false)
-        private val ffmpegCache = ConcurrentHashMap<String, Boolean>()
-
-        fun isFFmpegAvailable(ffmpegPath: String): Boolean {
-            return ffmpegCache.computeIfAbsent(ffmpegPath) { path ->
-                FFmpegResolver.testExecutable(path)
-            }
-        }
-
-        fun clearFFmpegCache() {
-            ffmpegCache.clear()
-        }
+        fun isFFmpegAvailable(ffmpegPath: String): Boolean = FFmpegResolver.testExecutable(ffmpegPath)
+        fun clearFFmpegCache() = FFmpegResolver.clearCache()
     }
 
     fun seek(positionMs: Long) {
-        if (stopped.get() || (isCurrentlyImage && isImageUrl(sourceUrl))) return
+        if (stopped.get() || (isCurrentlyImage && (sourceUrl == fallbackImageUrl || isImageUrl(sourceUrl)))) return
         restartPlayback(positionMs)
     }
 
     fun stop() {
         if (stopped.compareAndSet(false, true)) {
             playback.stop()
-            clearScreen()
+            clearScreen(true)
         }
     }
 
@@ -1039,13 +1173,5 @@ class VideoPlayer(
         return true
     }
 
-    private fun isImageUrl(url: String): Boolean {
-        if (url.isBlank()) return false
-        val lower = url.lowercase(Locale.ROOT)
-        return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
-                lower.endsWith(".webp") || lower.endsWith(".bmp") || lower.endsWith(".gif") ||
-                lower.contains("/vi/") || lower.contains("ytimg.com") ||
-                lower.contains("googleusercontent.com") || lower.contains("ggpht.com")
-    }
 }
 

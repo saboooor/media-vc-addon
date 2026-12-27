@@ -54,4 +54,11 @@ class MediaToolsTest {
             FFmpegResolver.clearCache()
         }
     }
+
+    @Test fun `download button accepts web pages and can be disabled`() {
+        assertEquals("https://example.org/mod", companionLink(" https://example.org/mod "))
+        listOf("", "file:///mod", "https://", "not a URL", "https://user@example.org").forEach {
+            assertNull(companionLink(it))
+        }
+    }
 }
