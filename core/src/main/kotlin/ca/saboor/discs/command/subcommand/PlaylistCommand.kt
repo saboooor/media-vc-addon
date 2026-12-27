@@ -3,8 +3,6 @@ package ca.saboor.discs.command.subcommand
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.utils.playlistContainer
 import ca.saboor.discs.utils.queueJukebox
-import org.bukkit.event.block.BlockExplodeEvent
-import org.bukkit.event.entity.EntityExplodeEvent
 import ca.saboor.discs.audio.AutoMix
 import ca.saboor.discs.audio.MixEnvelope
 import ca.saboor.discs.audio.MixFeatures
@@ -1037,15 +1035,6 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onBreak(event: BlockBreakEvent) = stopForRemoval(event.block)
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onExplode(event: EntityExplodeEvent) {
-        if (event.entityType.name in setOf("WIND_CHARGE", "BREEZE_WIND_CHARGE")) return
-        event.blockList().forEach(::stopForRemoval)
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onBlockExplode(event: BlockExplodeEvent) = event.blockList().forEach(::stopForRemoval)
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onUnload(event: ChunkUnloadEvent) {

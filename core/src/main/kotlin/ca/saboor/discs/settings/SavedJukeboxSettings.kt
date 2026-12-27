@@ -4,6 +4,8 @@ import ca.saboor.discs.event.HologramOffset
 import ca.saboor.discs.event.JukeboxBassLamps
 import ca.saboor.discs.visualizer.VisualizerInstance
 import com.google.gson.Gson
+import org.bukkit.persistence.PersistentDataContainer
+import su.plo.voice.discs.AddonKeys
 
 /** Item/block payload; playback jobs and queued disc contents are deliberately excluded. */
 data class SavedJukeboxSettings(
@@ -28,6 +30,7 @@ data class SavedJukeboxSettings(
     val rightNoteBlock: JukeboxBassLamps.Position? = null,
     val noteBlock: JukeboxBassLamps.Position? = null,
     val filterConfig: ca.saboor.discs.audio.AudioFilterConfig = ca.saboor.discs.audio.AudioFilterConfig(),
+    val lightMotion: LightMotion = LightMotion.DEFAULT,
 ) {
     fun validate(): SavedJukeboxSettings {
         requireNotNull(hologramVisibility)
@@ -49,7 +52,9 @@ data class SavedJukeboxSettings(
         }
         require(lightFalloff == null || (lightFalloff.isFinite() && lightFalloff in 0.0..1.0))
         require(lamps.size <= 1024)
-        require(theatreLamps.all { it in lamps })
+        lightMotion.validate()
+        require(theatreLamps.size <= lamps.size)
+        if (theatreLamps.isNotEmpty()) require(lamps.toHashSet().containsAll(theatreLamps))
         require(lampBands.isEmpty() || lampBands.size == lamps.size)
         lampBands.forEach { requireNotNull(it) }
         for (lamp in lamps + listOfNotNull(noteBlock, leftNoteBlock, rightNoteBlock)) {
@@ -59,11 +64,24 @@ data class SavedJukeboxSettings(
         require(screenName == null || screenName.length <= 128)
         return this
     }
-    fun encode(): String = Gson().toJson(validate())
+    fun encode(): String = gson.toJson(validate())
+
+    // Placed links are managed by the light and screen registries. Only drops carry links.
+    internal fun forBlock() = if (lamps.isEmpty() && screenName == null) this else
+        copy(lamps = emptyList(), theatreLamps = emptyList(), lampBands = emptyList(), screenName = null)
+
+    internal fun writeTo(data: PersistentDataContainer) = payload.write(data, encode())
+
     companion object {
+        private val gson = Gson()
+        private val payload by lazy { JukeboxPayload(AddonKeys.jukeboxSettingsKey) }
+        private const val MAX_CHARS = 262144
+
+        internal fun readFrom(data: PersistentDataContainer) = payload.read(data)?.let(::decode)
+
         fun decode(json: String): SavedJukeboxSettings? = runCatching {
-            require(json.length <= 262144)
-            Gson().fromJson(json, SavedJukeboxSettings::class.java).validate()
+            require(json.length <= MAX_CHARS)
+            gson.fromJson(json, SavedJukeboxSettings::class.java).validate()
         }.getOrNull()
     }
 }

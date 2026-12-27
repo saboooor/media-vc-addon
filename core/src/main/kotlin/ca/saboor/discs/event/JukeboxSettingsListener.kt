@@ -2,13 +2,13 @@ package ca.saboor.discs.event
 
 import ca.saboor.discs.command.subcommand.PlaylistCommand
 import ca.saboor.discs.screen.ScreenManager
-import ca.saboor.discs.settings.JukeboxPayload
 import ca.saboor.discs.settings.SavedJukeboxSettings
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.Bukkit
+import org.bukkit.Chunk
 import org.bukkit.GameMode
 import org.bukkit.Material
 import org.bukkit.block.Block
@@ -16,12 +16,13 @@ import org.bukkit.block.TileState
 import org.bukkit.event.*
 import org.bukkit.event.block.BlockBreakEvent
 import org.bukkit.event.block.BlockDropItemEvent
+import org.bukkit.event.block.BlockExplodeEvent
+import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.block.BlockPlaceEvent
 import org.bukkit.event.world.ChunkLoadEvent
 import org.bukkit.event.world.ChunkUnloadEvent
 import org.bukkit.inventory.ItemStack
 import org.koin.core.component.inject
-import su.plo.voice.discs.AddonKeys
 import su.plo.voice.discs.event.JukeboxEventListener
 import su.plo.voice.discs.utils.PluginKoinComponent
 
@@ -35,23 +36,37 @@ class JukeboxSettingsListener(
     private val screens: ScreenManager,
 ) : Listener, PluginKoinComponent {
     private val scope: CoroutineScope by inject()
-    private val payload = JukeboxPayload(AddonKeys.jukeboxSettingsKey)
     private val pending = ConcurrentHashMap<Block, SavedJukeboxSettings>()
 
-    private fun capture(block: Block): SavedJukeboxSettings {
+    private fun capture(block: Block, portable: Boolean = false): SavedJukeboxSettings {
         val fade = playlists.crossfadeSettings(block)
-        return SavedJukeboxSettings(volume = playback.volumeSetting(block),
-            loop = playlists.playbackModes(block).first, shuffle = playlists.playbackModes(block).second, stereo = playback.stereoMode(block), autoMix = playlists.autoMixEnabled(block), crossfade = fade.first, lastCrossfade = fade.second,
-            hologram = holograms.getOffset(block).copy(), queueHologram = holograms.getOffset(block, queue = true).copy(), hologramVisibility = holograms.visibility(block), visualizers = visualizers.instances(block),
-            lightFalloff = if (lamps.isAutoFalloff(block)) null else lamps.falloff(block), lamps = lamps.linkedPositions(block), lampBands = lamps.linkedBands(block), theatreLamps = lamps.theatrePositions(block), screenName = screens.getScreenForJukebox(block)?.name, noteBlock = playback.noteLink(block),
-            leftNoteBlock = playback.channelNoteLink(block, true), rightNoteBlock = playback.channelNoteLink(block, false),
-            filterConfig = playback.filterConfig(block))
+        val modes = playlists.displayedModes(block)
+        // Take one snapshot so each band stays paired with its lamp, even during an edit.
+        val lights = if (portable) lamps.linkedLights(block) else emptyList()
+        return SavedJukeboxSettings(
+            volume = playback.volumeSetting(block),
+            loop = modes.first, shuffle = modes.second, stereo = playback.stereoMode(block),
+            autoMix = playlists.autoMixEnabled(block), crossfade = fade.first, lastCrossfade = fade.second,
+            hologram = holograms.getOffset(block).copy(),
+            queueHologram = holograms.getOffset(block, queue = true).copy(),
+            hologramVisibility = holograms.visibility(block), visualizers = visualizers.instances(block),
+            lightFalloff = if (lamps.isAutoFalloff(block)) null else lamps.falloff(block),
+            lightMotion = lamps.motion(block),
+            lamps = lights.map { it.lamp },
+            lampBands = lights.map { it.band ?: ca.saboor.discs.visualizer.LightBand.BASS },
+            theatreLamps = lights.mapNotNull { if (it.theatre) it.lamp else null },
+            screenName = if (portable) screens.getScreenForJukebox(block)?.name else null,
+            noteBlock = playback.noteLink(block),
+            leftNoteBlock = playback.channelNoteLink(block, true),
+            rightNoteBlock = playback.channelNoteLink(block, false),
+            filterConfig = playback.filterConfig(block)
+        )
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     fun beforeBreak(event: BlockBreakEvent) {
         if (event.block.type != Material.JUKEBOX) return
-        val settings = capture(event.block)
+        val settings = capture(event.block, portable = true)
         pending[event.block] = settings
         scope.launch { delay(2000); pending.remove(event.block, settings) }
     }
@@ -65,16 +80,37 @@ class JukeboxSettingsListener(
                     savedItem(ItemStack(Material.JUKEBOX), settings))
             }
         }
-        visualizers.clearSettings(event.block)
-        holograms.resetOffset(event.block)
-        holograms.resetOffset(event.block, queue = true)
-        holograms.clearVisibility(event.block)
-        playlists.clearSettings(event.block)
-        playback.clearVolume(event.block)
-        screens.getScreenForJukebox(event.block)?.let { screen ->
-            screens.stopVideo(screen)
-            screen.jukeboxWorld = null; screen.jukeboxX = null; screen.jukeboxY = null; screen.jukeboxZ = null
-            screens.saveScreens()
+        clearSettings(event.block)
+    }
+
+    private fun clearSettings(block: Block) {
+        visualizers.clearSettings(block)
+        holograms.clearSettings(block)
+        playlists.clearSettings(block)
+        playback.clearSettings(block)
+        screens.detachJukebox(block)
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun onExplode(event: EntityExplodeEvent) {
+        // Wind charges trigger blocks without breaking them.
+        when (event.entityType.name) {
+            "WIND_CHARGE", "BREEZE_WIND_CHARGE" -> return
+            else -> destroyed(event.blockList())
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun onBlockExplode(event: BlockExplodeEvent) = destroyed(event.blockList())
+
+    private fun destroyed(blocks: List<Block>) {
+        lamps.unlinkBroken(blocks)
+        for (block in blocks) {
+            playlists.stopForRemoval(block)
+            if (block.type != Material.JUKEBOX) continue
+            pending.remove(block)
+            playback.stopPlayback(block)
+            clearSettings(block)
         }
     }
 
@@ -89,7 +125,7 @@ class JukeboxSettingsListener(
 
     private fun savedItem(item: ItemStack, settings: SavedJukeboxSettings): ItemStack {
         item.editMeta { meta ->
-            payload.write(meta.persistentDataContainer, settings.encode())
+            settings.writeTo(meta.persistentDataContainer)
             meta.lore((meta.lore() ?: emptyList()) + Component.text("Saved jukebox settings", NamedTextColor.GRAY))
         }
         return item
@@ -98,13 +134,14 @@ class JukeboxSettingsListener(
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onPlace(event: BlockPlaceEvent) {
         if (event.blockPlaced.type != Material.JUKEBOX) return
-        val json = event.itemInHand.itemMeta?.persistentDataContainer?.let(payload::read) ?: return
-        val settings = SavedJukeboxSettings.decode(json) ?: return
-        apply(event.blockPlaced, settings)
-        write(event.blockPlaced, settings)
+        val data = event.itemInHand.itemMeta?.persistentDataContainer ?: return
+        val settings = SavedJukeboxSettings.readFrom(data) ?: return
+        apply(event.blockPlaced, settings, placing = true)
+        val tile = event.blockPlaced.getState(false) as? TileState ?: return
+        settings.forBlock().writeTo(tile.persistentDataContainer)
     }
 
-    private fun apply(block: Block, settings: SavedJukeboxSettings) {
+    private fun apply(block: Block, settings: SavedJukeboxSettings, placing: Boolean = false) {
         playback.restoreVolume(block, settings.volume)
         playback.restoreStereo(block, settings.stereo)
         fun nearby(position: JukeboxBassLamps.Position?) = position?.takeIf {
@@ -121,45 +158,67 @@ class JukeboxSettingsListener(
         playlists.restoreCrossfade(block, settings.crossfade, settings.lastCrossfade)
         playlists.restoreAutoMix(block, settings.autoMix)
         visualizers.restore(block, settings.visualizers)
-        holograms.setOffset(block, settings.hologram.x, settings.hologram.y, settings.hologram.z)
-        holograms.setOffset(block, settings.queueHologram.x, settings.queueHologram.y, settings.queueHologram.z, queue = true)
-        holograms.setVisibility(block, settings.hologramVisibility)
+        holograms.setOffset(block, settings.hologram.x, settings.hologram.y, settings.hologram.z, persist = placing)
+        holograms.setOffset(block, settings.queueHologram.x, settings.queueHologram.y, settings.queueHologram.z, persist = placing, queue = true)
+        holograms.setVisibility(block, settings.hologramVisibility, persist = placing)
         if (settings.lightFalloff == null) lamps.setAutoFalloff(block, true)
         else lamps.setFalloff(block, settings.lightFalloff)
+        lamps.restoreMotion(block, settings.lightMotion)
+        // Normal loads use the link registries, including unlinks made since the last tile save.
+        if (!placing) return
         if (settings.lamps.isNotEmpty()) lamps.restoreLinks(block, settings.lamps, settings.lampBands, settings.theatreLamps)
         settings.screenName?.let { name ->
-            val screen = screens.getScreen(name)
-            if (screen != null && screen.worldName == block.world.name && (screen.jukeboxWorld == null || screen.isLinkedTo(block))) {
-                screens.linkJukebox(name, block)
-            }
+            if (screens.getScreen(name)?.worldName == block.world.name)
+                screens.linkJukebox(name, block, replace = false)
         }
     }
-    private fun write(block: Block, settings: SavedJukeboxSettings) {
-        if (block.type != Material.JUKEBOX) return
-        val state = block.state as? TileState ?: return
-        payload.write(state.persistentDataContainer, settings.encode())
-        state.update(false, false)
+
+    private fun restore(tile: TileState) {
+        SavedJukeboxSettings.readFrom(tile.persistentDataContainer)?.let { apply(tile.block, it) }
     }
-    private fun restore(block: Block) {
-        val state = block.state as? TileState ?: return
-        val json = payload.read(state.persistentDataContainer) ?: return
-        SavedJukeboxSettings.decode(json)?.let { apply(block, it) }
+
+    private inline fun forJukebox(chunk: Chunk, visit: (TileState) -> Unit) {
+        for (state in chunk.getTileEntities({ it.type == Material.JUKEBOX }, false))
+            if (state is TileState) visit(state)
     }
+
+    private fun persist(tile: TileState) {
+        val block = tile.block
+        if (playback.hasSettings(block) || playlists.hasSettings(block) || visualizers.hasSettings(block) ||
+            holograms.hasSettings(block) || lamps.hasSettings(block)) {
+            // Write through the live tile. CraftJukebox.update() restarts the current song.
+            capture(block).writeTo(tile.persistentDataContainer)
+        }
+    }
+
     @EventHandler(priority = EventPriority.LOWEST) fun onLoad(event: ChunkLoadEvent) {
-        event.chunk.tileEntities.filter { it.type == Material.JUKEBOX }.forEach { restore(it.block) }
+        forJukebox(event.chunk, ::restore)
     }
+
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     fun onUnload(event: ChunkUnloadEvent) {
-        event.chunk.tileEntities.filter { it.type == Material.JUKEBOX }.forEach { write(it.block, capture(it.block)) }
+        forJukebox(event.chunk, ::persist)
     }
+
+    // Queue/disc resume entries outlive the loaded tile. Evict only persisted settings.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    fun afterUnload(event: ChunkUnloadEvent) {
+        if (!event.isSaveChunk) return
+        forJukebox(event.chunk) { tile ->
+            val block = tile.block
+            playback.unloadSettings(block)
+            playlists.unloadSettings(block)
+            visualizers.clearSettings(block)
+            lamps.unloadSettings(block)
+        }
+    }
+
     fun start() {
-        Bukkit.getWorlds().flatMap { it.loadedChunks.toList() }.flatMap { it.tileEntities.toList() }
-            .filter { it.type == Material.JUKEBOX }.forEach { restore(it.block) }
+        for (world in Bukkit.getWorlds()) for (chunk in world.loadedChunks) forJukebox(chunk, ::restore)
     }
+
     fun shutdown() {
-        Bukkit.getWorlds().flatMap { it.loadedChunks.toList() }.flatMap { it.tileEntities.toList() }
-            .filter { it.type == Material.JUKEBOX }.forEach { write(it.block, capture(it.block)) }
+        for (world in Bukkit.getWorlds()) for (chunk in world.loadedChunks) forJukebox(chunk, ::persist)
         pending.clear()
     }
 }
-
