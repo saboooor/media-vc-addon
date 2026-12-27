@@ -17,3 +17,16 @@ internal object VideoAudioSync {
         else null
     private val pts = Regex("\\bpts_time:([^\\s]+)")
 }
+
+/** Avoid restarting FFmpeg for brief crossings of a screen's viewing radius. */
+internal class VideoDemand {
+    private var excessSince: Long? = null
+    fun shouldReopen(empty: Boolean, excessResolution: Boolean, now: Long): Boolean {
+        if (!empty && !excessResolution) {
+            excessSince = null
+            return false
+        }
+        val start = excessSince ?: now.also { excessSince = it }
+        return now - start >= 3_000_000_000L
+    }
+}

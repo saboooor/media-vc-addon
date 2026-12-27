@@ -10,10 +10,7 @@ internal class VideoDecodeBuffer(frameBytes: Int, budgetBytes: Int = 96 * 1024 *
     val frames: Channel<Frame>
     @Volatile var waitingForBuffer: Boolean = false
         private set
-    // Only the presentation loop consumes frames. Once it sees a queued frame, no
-    // other receiver can take it. A closed, drained channel also reports !isEmpty.
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
-    val hasQueuedFrames: Boolean get() = !frames.isEmpty && !frames.isClosedForReceive
+    val hasQueuedFrames: Boolean get() = frames.hasReplacement()
     data class Frame(val pixels: ByteArray, val timestampMs: Long)
 
     init {
@@ -45,3 +42,7 @@ internal class VideoDecodeBuffer(frameBytes: Int, budgetBytes: Int = 96 * 1024 *
 
     fun release(frame: Frame) { check(free.trySend(frame.pixels).isSuccess) { "Frame released twice" } }
 }
+
+// Each delivery queue has a single consumer. A closed, drained channel also reports !isEmpty.
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
+internal fun Channel<*>.hasReplacement() = !isEmpty && !isClosedForReceive

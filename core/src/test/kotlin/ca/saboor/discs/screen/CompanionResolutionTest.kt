@@ -25,6 +25,15 @@ class CompanionResolutionTest {
         )
     }
 
+    @Test fun `all map grids stay within the decode budget`() {
+        for (cols in 1..32) for (rows in 1..32) {
+            val size = CompanionResolution.cappedSize(cols * 128, rows * 128, "map", "map")
+            assertEquals(size, CompanionResolution.parseOutputSize("showinfo s:${size.width}x${size.height}"))
+            assertTrue(((size.width + 1) and -2) * ((size.height + 1) and -2) <= 8_294_400)
+            if (cols * rows * 128 * 128 <= 8_294_400) assertEquals(cols * 128, size.width)
+        }
+    }
+
     @Test fun `map size limit parses dimensions and ignores unlimited value`() {
         assertEquals(CompanionResolution.MapSizeLimit(8, 5), CompanionResolution.parseMapSizeLimit("8x5"))
         assertNull(CompanionResolution.parseMapSizeLimit("0x0"))
@@ -56,12 +65,13 @@ class CompanionResolutionTest {
         assumeTrue(runCatching { ProcessBuilder("ffmpeg", "-version").redirectOutput(ProcessBuilder.Redirect.DISCARD)
             .redirectError(ProcessBuilder.Redirect.DISCARD).start().waitFor() == 0 }.getOrDefault(false))
         for ((source, target, expected) in listOf(
+            Triple("320x180", CompanionResolution.Size(2880, 2880), CompanionResolution.Size(320, 320)),
             Triple("64x36", CompanionResolution.Size(1920, 1080), CompanionResolution.Size(64, 36)),
             Triple("64x64", CompanionResolution.Size(1920, 1080), CompanionResolution.Size(114, 64)),
             Triple("1920x1080", CompanionResolution.Size(1280, 720), CompanionResolution.Size(1280, 720))
         )) {
             val log = Files.createTempFile("companion-size", ".log").toFile()
-            val filter = VideoPlayer.videoFilter(30, target.width, target.height, true).removeSuffix(",realtime")
+            val filter = VideoPlayer.videoFilter(30, target.width, target.height).removeSuffix(",realtime")
             val process = ProcessBuilder("ffmpeg", "-hide_banner", "-f", "lavfi", "-i", "testsrc=size=$source:rate=30",
                 "-vf", "$filter,showinfo=checksum=0", "-frames:v", "1", "-threads:v", "1",
                 "-f", "rawvideo", "-pix_fmt", "rgb48le", "pipe:1").redirectError(log).start()

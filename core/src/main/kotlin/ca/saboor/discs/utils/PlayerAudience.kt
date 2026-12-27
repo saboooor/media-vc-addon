@@ -35,10 +35,11 @@ object PlayerAudience : Listener {
     private val worldNames = ConcurrentHashMap<String, String>()
     // Wait for the client after join, world change and respawn. Keep each
     // acknowledgement on its own session, even if a player reconnects with the same UUID.
-    private class ScreenSession(val player: Player, @Volatile var ready: Boolean = false)
+    internal class ScreenSession(val player: Player, @Volatile var ready: Boolean = false)
     private val screenReady = ConcurrentHashMap<UUID, ScreenSession>()
 
     private fun session(id: UUID, player: Player) = screenReady[id]?.takeIf { it.player === player }
+    internal fun session(player: Player) = session(player.uniqueId, player)?.takeIf { it.ready }
     fun canReceiveScreen(player: Player): Boolean = session(player.uniqueId, player)?.ready == true
     internal fun levelReady(id: UUID, player: Player) {
         session(id, player)?.ready = true

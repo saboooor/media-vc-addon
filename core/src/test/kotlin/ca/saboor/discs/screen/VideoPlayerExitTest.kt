@@ -2,8 +2,48 @@ package ca.saboor.discs.screen
 
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import kotlinx.coroutines.*
+import java.nio.file.Path
 
 class VideoPlayerExitTest {
+    @Test fun `paused startup waits and decoder closes its proxy before artwork playback`(@TempDir folder: Path) = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
+        val captured = folder.resolve("input").toFile()
+        val ffmpeg = folder.resolve("decoder").toFile()
+        ffmpeg.writeText("""#!/bin/sh
+for arg; do
+  case "${'$'}arg" in http://127.0.0.1:*) echo "${'$'}arg" > '${captured.path}' ;; esac
+done
+exit 1
+""")
+        assertTrue(ffmpeg.setExecutable(true))
+        val image = folder.resolve("cover.png").toFile()
+        javax.imageio.ImageIO.write(java.awt.image.BufferedImage(1, 1, java.awt.image.BufferedImage.TYPE_INT_RGB), "png", image)
+        val screen = Screen("test", "empty", "NORTH", 1, 1, emptyList(), listOf(listOf(27)))
+        val gate = VideoPreroll()
+        val player = VideoPlayer(screen, "http://example.invalid/video", ffmpegPath = ffmpeg.path,
+            fallbackImageUrl = image.path, coroutineScope = this, onCompletion = {}, preroll = gate,
+            hasFfmpeg = true, companionDownloadUrl = "")
+        try {
+            player.isPaused = true
+            gate.begin(1L)
+            player.start()
+            withTimeout(5000) { while (!player.isPlaying) delay(10) }
+            assertTrue(player.isPaused)
+            assertFalse(captured.exists())
+            player.isPaused = false
+            withTimeout(5000) { while (!player.hasRenderedFrame) delay(10) }
+            assertFalse(gate.waiting(2L))
+            val proxy = java.net.URI(captured.readText().trim())
+            assertTrue(player.isPlaying)
+            assertThrows(java.net.ConnectException::class.java) {
+                java.net.Socket(proxy.host, proxy.port).close()
+            }
+        } finally { player.stop() }
+        Unit
+    }
+
     @Test fun `truncated movie stream is recovered but real endings remain finished`() {
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 49_299))
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 0))

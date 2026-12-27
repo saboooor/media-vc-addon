@@ -7,6 +7,17 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class CompanionFrameEncoderTest {
+    @Test fun `closing releases the image cache and the next stream can encode again`() {
+        val encoder = CompanionFrameEncoder()
+        val pixels = ByteArray(32 * 32 * 3)
+        val first = encoder.encode(pixels, 32, 32, 85)
+        encoder.close()
+        encoder.close()
+        val next = encoder.use { it.encode(pixels, 32, 32, 85) }
+        assertNotSame(first, next)
+        assertArrayEquals(first, next)
+    }
+
     @Test fun `one JPEG contains the entire multi-frame display`() {
         val source = ByteArray(256 * 256 * 3)
         for (y in 0 until 256) for (x in 0 until 256) {
