@@ -44,6 +44,33 @@ class YtDlpClientTest {
         } finally { pool.shutdownNow(); client.close() }
     }
 
+    @Test fun `interrupting skipped video lookups releases both slots and a shared waiter can finish`() {
+        val marker = directory.resolve("started").toFile()
+        val executable = script("""
+            if [ ! -f '${directory.resolve("ready")}' ]; then
+                echo started >> '${marker.path}'
+                sleep 30
+            fi
+            echo '$json'
+        """.trimIndent())
+        val pool = Executors.newFixedThreadPool(3)
+        YtDlpClient(executable).use { client ->
+            try {
+                val skipped = listOf(360, 720).map { height ->
+                    pool.submit<YtDlpClient.Media> { client.video("abcdefghijk", height) }
+                }
+                val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while ((!marker.exists() || marker.readLines().size < 2) && System.nanoTime() < until) Thread.sleep(10)
+                assertEquals(2, marker.readLines().size)
+                val wanted = pool.submit<YtDlpClient.Media> { client.video("abcdefghijk", 720) }
+                directory.resolve("ready").toFile().createNewFile()
+                skipped.forEach { it.cancel(true) }
+                assertEquals("Song", wanted.get(5, TimeUnit.SECONDS).title)
+                assertEquals("Song", client.video("abcdefghijk", 1080).title)
+            } finally { pool.shutdownNow() }
+        }
+    }
+
     @Test fun `explicit config and queries are passed as literal arguments`() {
         val args = directory.resolve("args").toFile()
         val executable = script("printf '%s\\n' \"\$@\" > '${args.path}'\ncat <<'JSON'\n{\"title\":\"Results\",\"entries\":[]}\nJSON")

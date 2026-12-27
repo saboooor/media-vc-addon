@@ -324,7 +324,7 @@ class VideoPlayer(
         val outputPositionUs = AtomicLong(0L)
 
         try {
-            proc = ProcessBuilder(command).start()
+            proc = FFmpegResolver.start(ProcessBuilder(command))
             process = proc
 
             val stderrJob = coroutineScope.launch(Dispatchers.IO) {

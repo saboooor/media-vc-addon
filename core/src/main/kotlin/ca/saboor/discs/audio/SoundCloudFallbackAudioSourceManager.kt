@@ -1,5 +1,6 @@
 package ca.saboor.discs.audio
 
+import ca.saboor.discs.screen.FFmpegResolver
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.screen.VideoSourceResolver
 import com.google.gson.JsonObject
@@ -250,7 +251,7 @@ internal class SoundCloudFallbackAudioSourceManager(
                             "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
                         )
                     )
-                val process = ProcessBuilder(command).start()
+                val process = FFmpegResolver.start(ProcessBuilder(command))
                 val stderr = Capture(process.errorStream, 16 * 1024, process)
                 val errThread = thread(isDaemon = true, name = "disc-soundcloud-ffmpeg-err") { stderr.read() }
                 val chunks = ArrayBlockingQueue<ByteArray>(4)
