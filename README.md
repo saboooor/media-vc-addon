@@ -51,7 +51,7 @@ Chest queues:
 - Right-click the jukebox to open playback controls; choose Stop playback to stop. Breaking the chest or jukebox, unloading the jukebox chunk, or restarting the server stops the queue. Queues do not resume automatically.
 - Player-triggered playback needs `pv.addon.discs.play` (or the `vc` alias); hopper additions run without a player. Protection plugins can deny the inventory action or jukebox interaction.
 
-`/disc search <query>` – Search tracks on YouTube.
+`/disc search <youtube|soundcloud|jellyfin> <query>` – Search by source. The aliases `yt`, `sc` and `jf` also work. Jellyfin opens the same paginated browser as `/disc jellyfin search`, including series and episodes. It requires the Jellyfin and burn permissions in addition to search. Browsing results does not create playback grants.
 
 `/disc screen create [name]` – Start interactive screen creation. Click two diagonally opposite corner item frames on a wall to define the screen grid (click the same frame twice for 1x1), then click a jukebox to link it.
 
