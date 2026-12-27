@@ -3,6 +3,7 @@ package ca.saboor.discs.screen.companion;
 import ca.saboor.discs.screen.companion.ScreensClient.Texture;
 import com.mojang.blaze3d.platform.NativeImage;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -48,7 +49,12 @@ public abstract class ScreenPlayback implements ClientModInitializer {
             int anchor = anchors.getOrDefault(id, id);
             revisions.remove(anchor); pending.remove(anchor); videos.remove(anchor); videoSessions.remove(anchor); decoded.remove(anchor); assembler.clear(anchor); release(anchor);
         });
-        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> reset());
+        // Fabric can report a closed channel from Netty. Only the client thread owns the textures.
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(() -> {
+            var connection = client.getConnection();
+            if (connection == null || connection == handler) reset();
+        }));
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> reset());
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.level != level) { reset(); level = client.level; }
             // Bukkit advertises its plugin channels after the play connection is established.
