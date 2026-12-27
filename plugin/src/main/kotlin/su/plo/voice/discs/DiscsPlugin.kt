@@ -434,6 +434,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
     private fun reloadRuntimeConfig() {
         val reloaded = AddonConfig.loadConfig(pvServer, dataFolder, registerLanguages = false)
         reloaded.preserveRestartSettings(addonConfig)
+        ca.saboor.discs.screen.FFmpegResolver.clearCache()
         addonConfig = reloaded
         val debug = reloaded.debug || (pvServer?.debug() ?: false)
         debugLogger.enabled(debug)

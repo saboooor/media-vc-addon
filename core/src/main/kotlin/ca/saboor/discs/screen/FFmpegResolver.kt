@@ -9,14 +9,18 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import su.plo.slib.api.logging.McLoggerFactory
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicReference
 
 object FFmpegResolver {
 
     private val logger = org.slf4j.LoggerFactory.getLogger("FFmpegResolver")
 
-    @Volatile
-    private var cachedResolvedPath: String? = null
+    private data class Request(val folder: File, val configuredPath: String, val autoInstall: Boolean)
+    private data class Resolution(val request: Request, val path: String)
+    private val cached = AtomicReference<Resolution?>()
+    private val discovery = Mutex()
 
     val isWindows: Boolean = System.getProperty("os.name").lowercase(Locale.ROOT).contains("win")
     private val binaryName: String = if (isWindows) "ffmpeg.exe" else "ffmpeg"
@@ -35,93 +39,55 @@ object FFmpegResolver {
         autoInstall: Boolean = true,
         onProgress: ((String) -> Unit)? = null
     ): String? {
-        cachedResolvedPath?.let { cached ->
-            if (testExecutable(cached)) return cached
-            cachedResolvedPath = null
-        }
-
-        return withContext(Dispatchers.IO) {
-            // 1. Check configured path if custom
-            if (configuredPath != "ffmpeg") {
-                val candidates = listOf(
-                    File(configuredPath),
-                    File(dataFolder, configuredPath)
-                )
-                for (file in candidates) {
-                    if (file.exists() && file.isFile) {
-                        trySetExecutable(file)
-                        if (testExecutable(file.absolutePath)) {
-                            logger.info("Found custom FFmpeg at ${file.absolutePath}")
-                            cachedResolvedPath = file.absolutePath
-                            return@withContext file.absolutePath
+        val request = Request(dataFolder.absoluteFile, configuredPath, autoInstall)
+        cached.get()?.takeIf { it.request == request }?.let { return it.path }
+        return discovery.withLock {
+            cached.get()?.takeIf { it.request == request }?.let { return it.path }
+            val path = withContext(Dispatchers.IO) {
+                val candidates = buildSet {
+                    if (configuredPath.isNotBlank() && configuredPath != "ffmpeg") {
+                        add(File(configuredPath).absoluteFile)
+                        if (!File(configuredPath).isAbsolute) add(File(dataFolder, configuredPath).absoluteFile)
+                    }
+                    for (folder in listOf(File(dataFolder, "bin"), dataFolder, File("."))) {
+                        for (name in listOf(binaryName, "ffmpeg", "ffmpeg.exe")) {
+                            add(File(folder, name).absoluteFile.normalize())
                         }
                     }
                 }
+                candidates.firstOrNull { it.isFile && testExecutable(it.path) }?.path
+                    ?: "ffmpeg".takeIf { testExecutable(it) }
+                    ?: if (autoInstall) download(dataFolder, onProgress) else null
             }
-
-            // 2. Check local plugin and server directory candidates
-            val localCandidates = listOf(
-                File(dataFolder, "bin/$binaryName"),
-                File(dataFolder, "bin/ffmpeg"),
-                File(dataFolder, "bin/ffmpeg.exe"),
-                File(dataFolder, binaryName),
-                File(dataFolder, "ffmpeg"),
-                File(dataFolder, "ffmpeg.exe"),
-                File(binaryName),
-                File("ffmpeg"),
-                File("ffmpeg.exe")
-            ).distinct()
-
-            for (file in localCandidates) {
-                if (file.exists() && file.isFile) {
-                    trySetExecutable(file)
-                    if (testExecutable(file.absolutePath)) {
-                        logger.info("Found portable FFmpeg at ${file.absolutePath}")
-                        cachedResolvedPath = file.absolutePath
-                        return@withContext file.absolutePath
-                    } else {
-                        logger.warn("Found candidate FFmpeg binary at '${file.absolutePath}', but execution test failed! (canExecute=${file.canExecute()}, length=${file.length()}). Check container permissions or binary architecture.")
-                    }
-                }
-            }
-
-            // 3. Check system PATH
-            if (testExecutable("ffmpeg")) {
-                logger.info("Using system FFmpeg from PATH")
-                cachedResolvedPath = "ffmpeg"
-                return@withContext "ffmpeg"
-            }
-
-            // 4. If auto-install is enabled, download static portable binary
-            if (autoInstall) {
-                val installed = installStaticFFmpeg(dataFolder, onProgress)
-                if (installed != null) {
-                    cachedResolvedPath = installed
-                    return@withContext installed
-                }
-            }
-
-            null
+            if (path != null) cached.set(Resolution(request, path))
+            path
         }
     }
 
-    fun clearCache() {
-        cachedResolvedPath = null
+    fun clearCache() = cached.set(null)
+
+    internal fun start(builder: ProcessBuilder): Process = try {
+        builder.start()
+    } catch (e: IOException) {
+        val entry = cached.get()
+        if (entry?.path == builder.command().first()) cached.compareAndSet(entry, null)
+        throw e
     }
 
     fun testExecutable(path: String): Boolean {
         return try {
             val file = File(path)
-            if (file.exists() && file.isFile) {
-                trySetExecutable(file)
-            }
+            if (file.isFile) trySetExecutable(file)
             val process = ProcessBuilder(path, "-version")
                 .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .start()
-            val ok = process.waitFor(3, TimeUnit.SECONDS) && process.exitValue() == 0
-            process.destroyForcibly()
-            ok
-        } catch (e: Throwable) {
+            try {
+                process.waitFor(3, TimeUnit.SECONDS) && process.exitValue() == 0
+            } finally {
+                if (process.isAlive) process.destroyForcibly()
+            }
+        } catch (e: IOException) {
             logger.debug("testExecutable failed for '$path': ${e.message}")
             false
         }
@@ -142,91 +108,99 @@ object FFmpegResolver {
      * Downloads and installs a platform-specific static portable FFmpeg binary into plugins/vc-addon-discs/bin/.
      */
     suspend fun installStaticFFmpeg(dataFolder: File, onProgress: ((String) -> Unit)? = null): String? {
-        return withContext(Dispatchers.IO) {
-            val downloadUrl = getDownloadUrlForCurrentPlatform()
-            if (downloadUrl == null) {
-                val os = System.getProperty("os.name")
-                val arch = System.getProperty("os.arch")
-                logger.warn("Automatic FFmpeg download is not supported for platform: $os ($arch). Please upload a static ffmpeg binary to 'plugins/vc-addon-discs/bin/ffmpeg'.")
-                onProgress?.invoke("Automatic FFmpeg download not supported for $os ($arch).")
-                return@withContext null
+        return discovery.withLock {
+            clearCache()
+            withContext(Dispatchers.IO) {
+                val local = File(dataFolder, "bin/$binaryName")
+                if (local.isFile && testExecutable(local.absolutePath)) local.absolutePath
+                else download(dataFolder, onProgress)
+            }
+        }
+    }
+
+    private fun download(dataFolder: File, onProgress: ((String) -> Unit)?): String? {
+        val downloadUrl = getDownloadUrlForCurrentPlatform()
+        if (downloadUrl == null) {
+            val os = System.getProperty("os.name")
+            val arch = System.getProperty("os.arch")
+            logger.warn("Automatic FFmpeg download is not supported for platform: $os ($arch). Please upload a static ffmpeg binary to 'plugins/vc-addon-discs/bin/ffmpeg'.")
+            onProgress?.invoke("Automatic FFmpeg download not supported for $os ($arch).")
+            return null
+        }
+
+        val binDir = File(dataFolder, "bin")
+        binDir.mkdirs()
+        val targetFile = File(binDir, binaryName)
+        val tempZip = File(binDir, "ffmpeg-download.tmp")
+
+        try {
+            logger.info("Downloading static portable FFmpeg from $downloadUrl ...")
+            onProgress?.invoke("Downloading portable FFmpeg...")
+
+            val conn = URI(downloadUrl).toURL().openConnection() as HttpURLConnection
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0 (vc-addon-discs)")
+            conn.connectTimeout = 15000
+            conn.readTimeout = 60000
+            conn.instanceFollowRedirects = true
+
+            // Follow redirects manually if needed (GitHub releases redirect to AWS S3)
+            var currentConn = conn
+            var status = currentConn.responseCode
+            var redirects = 0
+            while ((status == HttpURLConnection.HTTP_MOVED_TEMP || status == HttpURLConnection.HTTP_MOVED_PERM || status == 307 || status == 308) && redirects < 5) {
+                val location = currentConn.getHeaderField("Location") ?: break
+                currentConn.disconnect()
+                currentConn = URI(location).toURL().openConnection() as HttpURLConnection
+                currentConn.setRequestProperty("User-Agent", "Mozilla/5.0 (vc-addon-discs)")
+                currentConn.connectTimeout = 15000
+                currentConn.readTimeout = 60000
+                status = currentConn.responseCode
+                redirects++
             }
 
-            val binDir = File(dataFolder, "bin")
-            binDir.mkdirs()
-            val targetFile = File(binDir, binaryName)
-            val tempZip = File(binDir, "ffmpeg-download.tmp")
-
-            try {
-                logger.info("Downloading static portable FFmpeg from $downloadUrl ...")
-                onProgress?.invoke("Downloading portable FFmpeg...")
-
-                val conn = URI(downloadUrl).toURL().openConnection() as HttpURLConnection
-                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (vc-addon-discs)")
-                conn.connectTimeout = 15000
-                conn.readTimeout = 60000
-                conn.instanceFollowRedirects = true
-
-                // Follow redirects manually if needed (GitHub releases redirect to AWS S3)
-                var currentConn = conn
-                var status = currentConn.responseCode
-                var redirects = 0
-                while ((status == HttpURLConnection.HTTP_MOVED_TEMP || status == HttpURLConnection.HTTP_MOVED_PERM || status == 307 || status == 308) && redirects < 5) {
-                    val location = currentConn.getHeaderField("Location") ?: break
-                    currentConn.disconnect()
-                    currentConn = URI(location).toURL().openConnection() as HttpURLConnection
-                    currentConn.setRequestProperty("User-Agent", "Mozilla/5.0 (vc-addon-discs)")
-                    currentConn.connectTimeout = 15000
-                    currentConn.readTimeout = 60000
-                    status = currentConn.responseCode
-                    redirects++
-                }
-
-                if (status != HttpURLConnection.HTTP_OK) {
-                    throw IOException("HTTP download failed with status $status")
-                }
-
-                currentConn.inputStream.use { input ->
-                    tempZip.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
-
-                logger.info("Unpacking FFmpeg binary to ${targetFile.absolutePath} ...")
-                onProgress?.invoke("Extracting FFmpeg binary...")
-
-                ZipFile(tempZip).use { zip ->
-                    val entry = zip.entries().asSequence().firstOrNull {
-                        val name = it.name.lowercase(Locale.ROOT)
-                        name == "ffmpeg" || name == "ffmpeg.exe" || name.endsWith("/ffmpeg") || name.endsWith("/ffmpeg.exe")
-                    } ?: throw IllegalStateException("ffmpeg binary not found inside downloaded archive")
-
-                    zip.getInputStream(entry).use { entryInput ->
-                        targetFile.outputStream().use { targetOutput ->
-                            entryInput.copyTo(targetOutput)
-                        }
-                    }
-                }
-
-                tempZip.delete()
-                trySetExecutable(targetFile)
-
-                if (testExecutable(targetFile.absolutePath)) {
-                    logger.info("Static portable FFmpeg installed successfully at ${targetFile.absolutePath}")
-                    onProgress?.invoke("Static portable FFmpeg installed and verified successfully!")
-                    cachedResolvedPath = targetFile.absolutePath
-                    return@withContext targetFile.absolutePath
-                } else {
-                    logger.warn("FFmpeg downloaded to ${targetFile.absolutePath} but failed execution test (container may enforce noexec).")
-                    onProgress?.invoke("FFmpeg downloaded but failed execution test (container may enforce noexec).")
-                    return@withContext null
-                }
-            } catch (e: Exception) {
-                tempZip.delete()
-                logger.error("Failed to automatically download and unpack FFmpeg: ${e.message}", e)
-                onProgress?.invoke("Failed to install FFmpeg: ${e.message}")
-                return@withContext null
+            if (status != HttpURLConnection.HTTP_OK) {
+                throw IOException("HTTP download failed with status $status")
             }
+
+            currentConn.inputStream.use { input ->
+                tempZip.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+
+            logger.info("Unpacking FFmpeg binary to ${targetFile.absolutePath} ...")
+            onProgress?.invoke("Extracting FFmpeg binary...")
+
+            ZipFile(tempZip).use { zip ->
+                val entry = zip.entries().asSequence().firstOrNull {
+                    val name = it.name.lowercase(Locale.ROOT)
+                    name == "ffmpeg" || name == "ffmpeg.exe" || name.endsWith("/ffmpeg") || name.endsWith("/ffmpeg.exe")
+                } ?: throw IllegalStateException("ffmpeg binary not found inside downloaded archive")
+
+                zip.getInputStream(entry).use { entryInput ->
+                    targetFile.outputStream().use { targetOutput ->
+                        entryInput.copyTo(targetOutput)
+                    }
+                }
+            }
+
+            tempZip.delete()
+            trySetExecutable(targetFile)
+
+            if (testExecutable(targetFile.absolutePath)) {
+                logger.info("Static portable FFmpeg installed successfully at ${targetFile.absolutePath}")
+                onProgress?.invoke("Static portable FFmpeg installed and verified successfully!")
+                return targetFile.absolutePath
+            } else {
+                logger.warn("FFmpeg downloaded to ${targetFile.absolutePath} but failed execution test (container may enforce noexec).")
+                onProgress?.invoke("FFmpeg downloaded but failed execution test (container may enforce noexec).")
+                return null
+            }
+        } catch (e: Exception) {
+            tempZip.delete()
+            logger.error("Failed to automatically download and unpack FFmpeg: ${e.message}", e)
+            onProgress?.invoke("Failed to install FFmpeg: ${e.message}")
+            return null
         }
     }
 

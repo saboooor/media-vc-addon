@@ -1,10 +1,8 @@
 package ca.saboor.discs.screen
 
 import ca.saboor.discs.audio.QualityYoutubeSourceManager
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import ca.saboor.discs.youtube.runYtDlp
 import java.net.URI
-import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 import su.plo.voice.discs.PlasmoAudioPlayerManager
 import su.plo.voice.lavaplayer.libs.dev.lavalink.youtube.YoutubeAudioSourceManager
@@ -72,6 +70,8 @@ object VideoSourceResolver {
                 return ytdlpResolved
             }
 
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+
             // Option 2: Try resolving via Lavaplayer's YouTube source formats
             if (targetId != null && audioPlayerManager != null) {
                 val lpResolved = tryResolveWithLavaPlayer(targetId, audioPlayerManager, highResolution, maxVideoHeight)
@@ -92,27 +92,23 @@ object VideoSourceResolver {
         return trimmed
     }
 
-    private fun tryResolveWithYtDlp(url: String, ytdlpPath: String, highResolution: Boolean, maxVideoHeight: Int): String? {
+    internal fun tryResolveWithYtDlp(url: String, ytdlpPath: String, highResolution: Boolean, maxVideoHeight: Int): String? {
         return try {
-            val process = ProcessBuilder(
+            val command = listOf(
                 ytdlpPath,
                 "-g",
                 "-f",
                 if (highResolution) "bestvideo[ext=mp4][height<=${maxVideoHeight.coerceIn(144, 2160)}]/bestvideo[height<=${maxVideoHeight.coerceIn(144, 2160)}]/best[height<=${maxVideoHeight.coerceIn(144, 2160)}]" else "best[ext=mp4]/bestvideo[ext=mp4]+bestaudio/best",
                 "--no-playlist",
-                url
-            ).redirectErrorStream(true).start()
-
-            val exited = process.waitFor(8, TimeUnit.SECONDS)
-            if (exited && process.exitValue() == 0) {
-                val reader = BufferedReader(InputStreamReader(process.inputStream))
-                val firstLine = reader.readLine()?.trim()
-                if (!firstLine.isNullOrBlank() && (firstLine.startsWith("http://") || firstLine.startsWith("https://"))) {
-                    return firstLine
-                }
-            } else {
-                process.destroyForcibly()
+                "--", url
+            )
+            val result = runYtDlp(command, timeoutSeconds = 8)
+            if (result.exitCode != 0) return null
+            result.stdout.lineSequence().map(String::trim).firstOrNull {
+                it.startsWith("http://") || it.startsWith("https://")
             }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
             null
         } catch (_: Exception) {
             null

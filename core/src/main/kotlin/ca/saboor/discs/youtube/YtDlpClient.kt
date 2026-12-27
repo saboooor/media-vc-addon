@@ -2,15 +2,12 @@ package ca.saboor.discs.youtube
 
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import java.io.ByteArrayOutputStream
-import java.io.InputStream
 import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
 
 /** One extraction service for audio and screen video. Never invokes a command shell. */
 internal class YtDlpClient(
@@ -41,7 +38,16 @@ internal class YtDlpClient(
         val key = "$id:$format"
         cache[key]?.takeIf { clock() < it.until }?.let { return it.media }
         val result = CompletableFuture<Media>()
-        pending.putIfAbsent(key, result)?.let { return it.get(timeoutSeconds + 5, TimeUnit.SECONDS) }
+        while (true) {
+            val existing = pending.putIfAbsent(key, result) ?: break
+            try {
+                return existing.get(timeoutSeconds + 5, TimeUnit.SECONDS)
+            } catch (failure: java.util.concurrent.ExecutionException) {
+                // Another wall abandoned its request. A remaining viewer can take ownership.
+                if (failure.cause !is InterruptedException) throw failure
+                pending.remove(key, existing)
+            }
+        }
         try {
             val json = run(listOf("--no-playlist", "-f", format, "--", "https://www.youtube.com/watch?v=$id"))
             val media = parseMedia(json)
@@ -71,7 +77,6 @@ internal class YtDlpClient(
     private fun run(arguments: List<String>): JsonObject {
         check(!closed.get()) { "YouTube extractor is stopped" }
         check(slots.tryAcquire(2, TimeUnit.SECONDS)) { "YouTube extractor is busy; retry shortly" }
-        var process: Process? = null
         try {
             check(!closed.get()) { "YouTube extractor is stopped" }
             val command = mutableListOf(executable, "--ignore-config")
@@ -79,22 +84,10 @@ internal class YtDlpClient(
             command.addAll(listOf("--dump-single-json", "--skip-download", "--no-progress", "--no-warnings",
                 "--socket-timeout", "10", "--retries", "1", "--extractor-retries", "1"))
             command.addAll(arguments)
-            val proc = ProcessBuilder(command).start()
-            process = proc
-            processes.add(proc)
-            if (closed.get()) { proc.destroyForcibly(); error("YouTube extractor is stopped") }
-            proc.outputStream.close()
-            val stdout = Capture(proc.inputStream, 8 * 1024 * 1024, proc, true)
-            val stderr = Capture(proc.errorStream, 64 * 1024, proc, false)
-            val outThread = thread(isDaemon = true, name = "disc-ytdlp-output") { stdout.read() }
-            val errThread = thread(isDaemon = true, name = "disc-ytdlp-error") { stderr.read() }
-            check(proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)) { "YouTube extraction timed out after ${timeoutSeconds}s" }
-            outThread.join(1000); errThread.join(1000)
-            check(!outThread.isAlive && !errThread.isAlive) { "YouTube extractor output did not close" }
-            check(!stdout.overflow) { "YouTube extractor response exceeded the size limit" }
-            if (proc.exitValue() != 0) {
+            val result = runYtDlp(command, timeoutSeconds, processes, closed)
+            if (result.exitCode != 0) {
                 // Do not expose cookies, signed URLs or config-file diagnostics to players/logs.
-                val issue = ca.saboor.discs.audio.PlaybackFailure.youtubeIssue(stderr.text())
+                val issue = ca.saboor.discs.audio.PlaybackFailure.youtubeIssue(result.stderr)
                 val reason = when (issue) {
                     ca.saboor.discs.audio.PlaybackFailure.YoutubeIssue.RATE_LIMIT -> "YouTube rate limit exceeded; retry later"
                     ca.saboor.discs.audio.PlaybackFailure.YoutubeIssue.BOT_CHECK -> "YouTube bot verification required; check the yt-dlp PO-token provider"
@@ -102,38 +95,12 @@ internal class YtDlpClient(
                 }
                 throw IllegalStateException(reason)
             }
-            return JsonParser.parseString(stdout.text()).asJsonObject
+            return JsonParser.parseString(result.stdout).asJsonObject
         } catch (e: java.io.IOException) {
             throw IllegalStateException("Could not run yt-dlp; check youtube_source.ytdlp_path and executable permissions")
         } finally {
-            process?.let { proc ->
-                proc.descendants().forEach { it.destroyForcibly() }
-                if (proc.isAlive) proc.destroyForcibly()
-                processes.remove(proc)
-                runCatching { proc.inputStream.close(); proc.errorStream.close() }
-            }
             slots.release()
         }
-    }
-
-    private class Capture(val input: InputStream, val limit: Int, val process: Process, val stopOnOverflow: Boolean) {
-        private val bytes = ByteArrayOutputStream()
-        @Volatile var overflow = false
-        fun read() {
-            runCatching {
-                input.use {
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val count = it.read(buffer)
-                        if (count < 0) break
-                        val retained = minOf(count, limit - bytes.size())
-                        if (retained > 0) bytes.write(buffer, 0, retained)
-                        if (retained < count) { overflow = true; if (stopOnOverflow) { process.destroyForcibly(); break } }
-                    }
-                }
-            }
-        }
-        fun text(): String = bytes.toString(Charsets.UTF_8)
     }
 
     override fun close() {

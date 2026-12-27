@@ -81,14 +81,14 @@ internal class H264StreamEncoder(
         val rate = bitrateKbps.coerceIn(256, 20000)
         val keyInterval = keyframeInterval.coerceIn(1, fps.coerceAtLeast(1))
         val encodeThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
-        process = ProcessBuilder(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
+        process = FFmpegResolver.start(ProcessBuilder(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "rawvideo",
             "-pix_fmt", "rgb24", "-s", "${width}x$height", "-r", fps.toString(), "-i", "pipe:0",
             "-an", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264", "-preset", "ultrafast",
             "-tune", "zerolatency", "-profile:v", "baseline", "-pix_fmt", "yuv420p", "-threads", encodeThreads.toString(),
             "-crf", "23", "-maxrate", "${rate}k", "-bufsize", "${rate / 4}k",
             "-x264-params", "aud=1:repeat-headers=1:keyint=$keyInterval:min-keyint=$keyInterval:scenecut=0:bframes=0:ref=1:sliced-threads=1",
             "-flush_packets", "1", "-f", "h264", "pipe:1")
-            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            .redirectError(ProcessBuilder.Redirect.DISCARD))
         thread(isDaemon = true, name = "vcb-h264-input") {
             try {
                 process.outputStream.use { sink ->

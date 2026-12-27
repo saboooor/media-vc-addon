@@ -49,14 +49,14 @@ class VideoSourceResolverTest {
         val ytMusicUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
         val resolved = VideoSourceResolver.resolveVideoUrl(
             identifier = ytMusicUrl,
-            isYouTubeMusic = true
+            ytdlpPath = "missing-yt-dlp-for-test"
         )
         assertEquals("https://img.youtube.com/vi/dQw4w9WgXcQ/hqdefault.jpg", resolved)
 
         val withArtwork = VideoSourceResolver.resolveVideoUrl(
             identifier = ytMusicUrl,
             artworkUrl = "https://lh3.googleusercontent.com/album_art.jpg",
-            isYouTubeMusic = true
+            ytdlpPath = "missing-yt-dlp-for-test"
         )
         assertEquals("https://lh3.googleusercontent.com/album_art.jpg", withArtwork)
     }

@@ -1,5 +1,6 @@
 package ca.saboor.discs.jellyfin
 
+import ca.saboor.discs.screen.FFmpegResolver
 import ca.saboor.discs.screen.VideoSeekProxy
 import ca.saboor.discs.screen.VideoPlayer
 import java.io.IOException
@@ -42,7 +43,7 @@ internal class JellyfinLocalAudioTrack(
                     if (positionMs > 0) command.addAll(listOf("-ss", String.format(Locale.US, "%.3f", positionMs / 1000.0)))
                     command.addAll(listOf("-i", proxy.url, "-map", "0:a:0", "-vn", "-sn", "-dn",
                         "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"))
-                    val process = ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+                    val process = FFmpegResolver.start(ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD))
                     val chunks = ArrayBlockingQueue<Chunk>(2)
                     // Pipe reads cannot be interrupted by LavaPlayer's stop/seek signal. Keep
                     // them off the playback thread so it can always tear down FFmpeg promptly.
