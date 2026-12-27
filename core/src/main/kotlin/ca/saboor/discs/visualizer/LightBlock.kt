@@ -77,7 +77,13 @@ object LightBlock {
         "End Portal Frame",
     )
 
-    internal fun dyedFamily(material: Material): String? {
+    private val families = Material.entries.mapNotNull { material ->
+        findFamily(material)?.let { material to it }
+    }.toMap()
+
+    internal fun dyedFamily(material: Material): String? = families[material]
+
+    private fun findFamily(material: Material): String? {
         val name = material.name
         val suffix = dyedSuffixes.firstOrNull { name.endsWith("_$it") } ?: return null
         val prefix = name.removeSuffix("_$suffix")
@@ -160,6 +166,7 @@ object LightBlock {
                     if (state is TileState) tileStates.putIfAbsent(block, state)
                 }
                 block.setBlockData(target, false)
+                if (targetMat == original.material) tileStates.remove(block)?.update(true, false)
             }
             return
         }
@@ -183,8 +190,8 @@ object LightBlock {
     fun restore(block: Block, original: BlockData) {
         if (!matches(block, original)) { tileStates.remove(block); return }
         if (original is Lightable && dyedFamily(original.material) == null) update(block, original, false)
-        else if (block.blockData != original) {
-            block.setBlockData(original.clone(), original.material == Material.REDSTONE_BLOCK)
+        else {
+            if (block.blockData != original) block.setBlockData(original.clone(), original.material == Material.REDSTONE_BLOCK)
             tileStates.remove(block)?.update(true, false)
         }
     }
