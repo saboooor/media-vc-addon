@@ -1,3 +1,8 @@
+- Added native Minecraft 26.4 jukebox playlists and physical disc swaps on older servers. On 26.4, move double-chest and shulker playlists into a supported single chest before upgrading.
+- Added optional voice playback synchronization in Screen Companion 0.1.4. Install the server plugin and companion from the same build.
+- Preserved screen walls and maps when their jukebox is unlinked or broken.
+- Fixed voice source cleanup and paused playback startup. Repeated Jellyfin burns reuse equivalent grants.
+- Reduced repeated work in audio analysis, nearby searches, queue holograms, and subtitle rendering.
 - Added support for `26.3`.
 - LavaPlayer debug logs are now logged into server log file when `debug` is enabled in the config.
 - Fixed `/disc erase` with goat horns not restoring vanilla tooltips on `1.21.5+`.
