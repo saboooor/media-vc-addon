@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.event.ClickEvent
 import net.kyori.adventure.text.format.NamedTextColor
@@ -74,14 +76,16 @@ class VideoPlayer(
 
     val isPlaying: Boolean get() = playback.isPlaying
 
-    @Volatile
-    var isPaused = false
+    private val paused = MutableStateFlow(false)
+    var isPaused: Boolean
+        get() = paused.value
         set(value) {
-            if (field != value && isPlaying) {
+            if (paused.value == value) return
+            if (isPlaying) {
                 logger.info("Video on screen '${screen.name}' ${if (value) "paused" else "resumed"}")
             }
+            paused.value = value
             if (value) closeH264()
-            field = value
         }
 
     @Volatile
@@ -167,10 +171,16 @@ class VideoPlayer(
     @Volatile var displayedPositionMs: Long = 0L
         private set
 
-    fun start(startPositionMs: Long = 0L) {
+    fun start(startPositionMs: Long = 0L) = start(startPositionMs, false)
+
+    internal fun start(startPositionMs: Long, initiallyPaused: Boolean) {
         if (stopped.get()) return
-        isPaused = false
+        isPaused = initiallyPaused
         restartPlayback(startPositionMs)
+    }
+
+    private suspend fun awaitResume() {
+        if (isPaused) paused.first { !it }
     }
 
     private fun restartPlayback(positionMs: Long) {
@@ -182,6 +192,7 @@ class VideoPlayer(
             val recovery = VideoRecoveryPolicy()
             while (currentCoroutineContext().isActive && !stopped.get()) {
                 try {
+                    awaitResume()
                     runPlayback(resumePositionMs)
                     break
                 } catch (e: StalledPlayback) {
@@ -414,7 +425,7 @@ class VideoPlayer(
 
             for (frame in buffer.frames) {
                 try {
-                    while (isPaused && !stopped.get()) delay(20L)
+                    awaitResume()
                     currentCoroutineContext().ensureActive()
                     if (stopped.get()) break
                     framesRendered++
@@ -426,7 +437,7 @@ class VideoPlayer(
                         waitingForPresentation.set(true)
                         try {
                             while (!stopped.get() && currentCoroutineContext().isActive) {
-                                if (isPaused) { delay(20L); continue }
+                                awaitResume()
                                 val audioMs = audioClock()
                                 if (!syncWarned && System.nanoTime() - syncStarted >= TimeUnit.SECONDS.toNanos(5)) {
                                     logger.warn("Screen '${screen.name}' is waiting for audio synchronization: video=${videoMs}ms, audio=${audioMs?.let { "${it}ms" } ?: "not available"}")
@@ -601,13 +612,15 @@ class VideoPlayer(
             return
         }
 
+        // The player may have paused while the image was downloading.
+        awaitResume()
         hasRenderedFrame = true
         val initialPlayers = getNearbyPlayers()
         sliceAndSend(rawFrameBuffer, initialPlayers, imgWidth, imgHeight)
 
         while (!stopped.get() && currentCoroutineContext().isActive) {
             delay(1000L)
-            if (isPaused) continue
+            awaitResume()
             val nearbyPlayers = getNearbyPlayers()
             sliceAndSend(rawFrameBuffer, nearbyPlayers, imgWidth, imgHeight)
         }
