@@ -5,7 +5,10 @@
   "name": "Voice Bridge Screens",
   "description": "Full-color item-frame video for vc-addon-discs servers.",
   "environment": "client",
-  "entrypoints": { "client": ["ca.saboor.discs.screen.companion.ScreensClient"] },
+  "entrypoints": {
+    "client": ["ca.saboor.discs.screen.companion.ScreensClient"],
+    "voicechat": ["ca.saboor.discs.screen.companion.SimpleVoiceMonitor"]
+  },
   "mixins": ["vcb-screens.mixins.json"],
   "depends": { "fabricloader": ">=${loader_version}", "minecraft": "${minecraft_version}", "java": ">=${java_version}", "fabric-api": "*" }
 }

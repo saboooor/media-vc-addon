@@ -18,7 +18,7 @@ class H264VideoDecoderTest {
         var result = new ArrayList<FrameAssembler.Frame>();
         for (int n = 0; n + 1 < starts.size(); n++) {
             byte[] unit = Arrays.copyOfRange(bytes, starts.get(n), starts.get(n+1));
-            result.add(new FrameAssembler.Frame(10, 1, 1, new int[]{10}, unit, 1, 64, 48, 1, n, n % 10 == 0));
+            result.add(new FrameAssembler.Frame(10, 1, 1, new int[]{10}, unit, 1, 64, 48, 1, n, n % 10 == 0, null));
         }
         return result;
     }
@@ -67,7 +67,7 @@ class H264VideoDecoderTest {
             byte[] bytes = new byte[data.remaining()];
             data.get(bytes);
             var image = decoder.decode(new FrameAssembler.Frame(10, 1, 1, new int[]{10}, bytes,
-                    1, width, height, ++stream, 0, true));
+                    1, width, height, ++stream, 0, true, null));
             assertNotNull(image);
             assertEquals(width, image.width());
             assertEquals(height, image.height());
@@ -99,7 +99,7 @@ class H264VideoDecoderTest {
         var latest = key;
         for (int number = 0; number < 4; number++) {
             latest = new FrameAssembler.Frame(key.anchor(), key.columns(), key.rows(), key.maps(), key.jpeg(),
-                    key.codec(), key.width(), key.height(), key.stream(), number, true);
+                    key.codec(), key.width(), key.height(), key.stream(), number, true, null);
             decoder.offer(latest);
         }
         assertSame(latest, decoder.poll());

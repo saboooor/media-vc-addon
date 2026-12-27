@@ -10,44 +10,51 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
 import net.minecraft.resources.Identifier;
 
-import javax.imageio.ImageIO;
-import javax.imageio.stream.MemoryCacheImageInputStream;
-import java.io.ByteArrayInputStream;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Shared networking, decoding and per-screen lifetime across Minecraft renderers. */
 public abstract class ScreenPlayback implements ClientModInitializer {
-    private record Encoded(long session, long revision, byte[] jpeg, int columns, int rows, int[] maps, FrameAssembler.Frame video) {}
-    private record Decoded(long session, long revision, int[] pixels, int width, int height, int columns, int rows, int[] maps) {}
     private static final FrameAssembler assembler = new FrameAssembler();
     private static final Map<Integer, Integer> anchors = new HashMap<>();
     private static final Map<Integer, Integer> tileIndices = new HashMap<>();
     private static final Set<Integer> renderedScreens = new HashSet<>();
     private static final int LIMIT = FrameAssembler.LIMIT;
+    private static final ScreenSlots slots = new ScreenSlots(LIMIT);
+    private static boolean needsMetadata = true;
     private static final Map<Integer, Texture> textures = new LinkedHashMap<>(16, .75f, true);
-    private static final Map<Integer, Long> revisions = new HashMap<>();
-    private static final ConcurrentMap<Integer, Encoded> pending = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<Integer, H264VideoDecoder> videos = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<Integer, Encoded> videoSessions = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<Integer, Decoded> decoded = new ConcurrentHashMap<>();
+    private static final ConcurrentMap<Integer, ScreenDecoder> streams = new ConcurrentHashMap<>();
+    private static final PresentationQueue<ScreenDecoder.Decoded> presentation = new PresentationQueue<>();
     private static final ExecutorService decoder = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "vcb-screen-decoder"); t.setDaemon(true); return t;
     });
     private static final AtomicBoolean decoding = new AtomicBoolean();
-    private static long session, revision;
     private static int ticks;
     private static net.minecraft.client.multiplayer.ClientLevel level;
 
     @Override public void onInitializeClient() {
         VersionNetworking.register();
+        if (VoicePlayback.ENABLED && net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("plasmovoice")) {
+            try { PlasmoMonitor.load(); }
+            catch (LinkageError | RuntimeException e) {
+                VoicePlayback.LOG.warn("Plasmo Voice timing unavailable", e);
+            }
+        }
+        ClientPlayNetworking.registerGlobalReceiver(ClockPayload.TYPE, (payload, context) -> {
+            if (payload.bytes().length == 4) flush(java.nio.ByteBuffer.wrap(payload.bytes()).getInt());
+            else if (payload.bytes().length >= 32) {
+                int anchor = java.nio.ByteBuffer.wrap(payload.bytes()).getInt();
+                if (assembler.known(anchor) && admit(anchor)) VoicePlayback.receive(payload.bytes());
+            }
+        });
         ClientPlayNetworking.registerGlobalReceiver(ScreenMetadataPayload.TYPE, (payload, context) -> assembler.metadata(payload.bytes()));
         ClientPlayNetworking.registerGlobalReceiver(ScreenPayload.FRAME, (payload, context) -> accept(payload.bytes()));
         ClientPlayNetworking.registerGlobalReceiver(ClearPayload.TYPE, (payload, context) -> {
             int id = payload.mapId();
             int anchor = anchors.getOrDefault(id, id);
-            revisions.remove(anchor); pending.remove(anchor); videos.remove(anchor); videoSessions.remove(anchor); decoded.remove(anchor); assembler.clear(anchor); release(anchor);
+            retire(anchor);
+            assembler.clear(anchor);
         });
         // Fabric can report a closed channel from Netty. Only the client thread owns the textures.
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> client.execute(() -> {
@@ -57,8 +64,20 @@ public abstract class ScreenPlayback implements ClientModInitializer {
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> reset());
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if (client.level != level) { reset(); level = client.level; }
-            if (level != null && helloDue() && ClientPlayNetworking.canSend(HelloPayload.TYPE)) {
+            if (level == null) return;
+            // Announce RGB before the level-ready signal so the first picture needn't
+            // travel as vanilla tiles. Retry periodically for plugin reloads.
+            boolean refresh = helloDue();
+            if (refresh && ClientPlayNetworking.canSend(HelloPayload.TYPE)) {
                 ClientPlayNetworking.send(new HelloPayload());
+            }
+            if ((needsMetadata || refresh) && ClientPlayNetworking.canSend(ClockPayload.TYPE)) {
+                if (VoicePlayback.installed) {
+                    ClientPlayNetworking.send(new ClockPayload(new byte[] {1}));
+                    ClientPlayNetworking.send(new ClockPayload(new byte[] {2}));
+                }
+                if (needsMetadata) ClientPlayNetworking.send(new ClockPayload(new byte[] {3}));
+                needsMetadata = false;
             }
         });
     }
@@ -68,7 +87,7 @@ public abstract class ScreenPlayback implements ClientModInitializer {
 
     // Bukkit can advertise its channels after login. Wait for the client tick before sending.
     static void channelsRegistered(List<Identifier> channels) {
-        if (channels.contains(HelloPayload.TYPE.id())) ticks = 0;
+        if (channels.contains(HelloPayload.TYPE.id())) { ticks = 0; needsMetadata = true; }
     }
 
     /** Called on the render thread before drawing, independently of the 20 Hz game tick. */
@@ -76,11 +95,20 @@ public abstract class ScreenPlayback implements ClientModInitializer {
         renderedScreens.clear();
         var client = Minecraft.getInstance();
         if (client.level != level) { reset(); level = client.level; }
-        int uploaded = 0;
-        for (int id : decoded.keySet()) {
-            Decoded frame = decoded.remove(id);
-            if (frame != null && frame.session == session && Objects.equals(revisions.get(id), frame.revision)) upload(id, frame);
-            if (++uploaded == LIMIT) break;
+        long now = System.nanoTime();
+        for (var entry : streams.entrySet()) {
+            int id = entry.getKey();
+            var stream = entry.getValue();
+            var due = stream.buffer.poll(now);
+            if (due != null) decode(stream, due);
+            byte[] report = stream.buffer.report(id, now);
+            if (report != null && client.getConnection() != null && ClientPlayNetworking.canSend(ClockPayload.TYPE))
+                ClientPlayNetworking.send(new ClockPayload(report));
+            var frame = stream.take();
+            if (frame != null) stream.buffer.decoded(frame.timing(), now);
+            var ready = presentation.present(id, frame, frame == null ? null : frame.timing(),
+                    frame == null ? 0 : frame.pixels().length * Integer.BYTES, now);
+            if (ready != null) upload(id, ready);
         }
     }
 
@@ -88,17 +116,35 @@ public abstract class ScreenPlayback implements ClientModInitializer {
         FrameAssembler.Frame frame = assembler.accept(bytes);
         if (frame == null) return;
         int id = frame.anchor();
-        if (!revisions.containsKey(id) && revisions.size() >= LIMIT) return;
-        long next = revisions.computeIfAbsent(id, key -> ++revision);
-        var encoded = new Encoded(session, next, frame.jpeg(), frame.columns(), frame.rows(), frame.maps(), frame);
-        if (frame.codec() == 1) {
-            pending.remove(id);
-            videoSessions.put(id, encoded);
-            videos.computeIfAbsent(id, key -> new H264VideoDecoder()).offer(frame);
-        } else {
-            videos.remove(id); videoSessions.remove(id);
-            pending.put(id, encoded);
+        if (!admit(id)) return;
+        var stream = streams.get(id);
+        if (stream == null || stream.codec != frame.codec()) {
+            presentation.clear(id);
+            stream = new ScreenDecoder(frame.codec());
+            streams.put(id, stream);
         }
+        if (!stream.buffer.offer(frame, System.nanoTime())) decode(stream, frame);
+    }
+
+    private static boolean admit(int anchor) {
+        return slots.admit(anchor, System.nanoTime(), ScreenPlayback::retire);
+    }
+
+    private static void retire(int anchor) {
+        slots.remove(anchor);
+        flush(anchor);
+        release(anchor);
+        VoicePlayback.clear(anchor);
+    }
+
+    private static void flush(int anchor) {
+        streams.remove(anchor);
+        assembler.discardPartial(anchor);
+        presentation.clear(anchor);
+    }
+
+    private static void decode(ScreenDecoder stream, FrameAssembler.Frame frame) {
+        stream.offer(frame);
         scheduleDecode();
     }
 
@@ -106,52 +152,32 @@ public abstract class ScreenPlayback implements ClientModInitializer {
         if (!decoding.compareAndSet(false, true)) return;
         decoder.execute(() -> {
             try {
-                while (hasPending()) {
-                for (int id : videos.keySet()) {
-                    var video = videos.get(id);
-                    var owner = videoSessions.get(id);
-                    if (video == null || owner == null) continue;
-                    var encoded = video.poll();
-                    if (encoded == null) continue;
-                    var image = video.decode(encoded);
-                    if (image != null && videos.get(id) == video) decoded.put(id, new Decoded(owner.session, owner.revision,
-                        image.pixels(), image.width(), image.height(), encoded.columns(), encoded.rows(), encoded.maps()));
-                }
-                for (int id : pending.keySet()) {
-                    Encoded frame = pending.remove(id);
-                    if (frame == null) continue;
-                    try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(frame.jpeg))) {
-                        var readers = ImageIO.getImageReaders(input);
-                        if (!readers.hasNext()) continue;
-                        var reader = readers.next();
-                        try {
-                            reader.setInput(input);
-                            if (!VideoDimensions.valid(reader.getWidth(0), reader.getHeight(0))) continue;
-                            var image = reader.read(0);
-                            decoded.put(id, new Decoded(frame.session, frame.revision, image.getRGB(0, 0, image.getWidth(), image.getHeight(), null, 0, image.getWidth()), image.getWidth(), image.getHeight(), frame.columns, frame.rows, frame.maps));
-                        } finally { reader.dispose(); }
-                    } catch (Exception ignored) { /* Keep palette or last valid RGB texture. */ }
-                }
-                }
+                boolean work;
+                do {
+                    work = false;
+                    for (var stream : streams.values()) work |= stream.decodeNext();
+                } while (work);
             } finally {
                 decoding.set(false);
-                if (hasPending()) scheduleDecode();
+                // Catch arrivals between the final poll and releasing the worker.
+                for (var stream : streams.values()) if (stream.hasPending()) {
+                    scheduleDecode();
+                    break;
+                }
             }
         });
     }
 
-    private static boolean hasPending() { return !pending.isEmpty() || videos.values().stream().anyMatch(H264VideoDecoder::hasFrames); }
-
-    private static void upload(int id, Decoded frame) {
-        int width = frame.width, height = frame.height;
+    private static void upload(int id, ScreenDecoder.Decoded frame) {
+        int width = frame.width(), height = frame.height();
         if (width > 8192 || height > 8192) return;
         Texture texture = textures.get(id);
         if (texture != null) {
             NativeImage image = texture.pixels();
-            if (texture.columns() == frame.columns && texture.rows() == frame.rows
+            if (texture.columns() == frame.columns() && texture.rows() == frame.rows()
                     && image != null && image.getWidth() == width && image.getHeight() == height
-                    && Arrays.equals(texture.maps(), frame.maps)) {
-                writePixels(image, frame.pixels);
+                    && Arrays.equals(texture.maps(), frame.maps())) {
+                writePixels(image, frame.pixels());
                 texture.upload();
                 return;
             }
@@ -162,16 +188,16 @@ public abstract class ScreenPlayback implements ClientModInitializer {
         NativeImage image = new NativeImage(width, height, false);
         try {
             // Both Minecraft texture constructors upload the supplied image immediately.
-            writePixels(image, frame.pixels);
-            texture = Texture.create(name, image, frame.columns, frame.rows, frame.maps.clone());
+            writePixels(image, frame.pixels());
+            texture = Texture.create(name, image, frame.columns(), frame.rows(), frame.maps().clone());
         } catch (RuntimeException | Error failure) {
             image.close();
             throw failure;
         }
         textures.put(id, texture);
-        for (int i = 0; i < frame.maps.length; i++) {
-            anchors.put(frame.maps[i], id);
-            tileIndices.put(frame.maps[i], i);
+        for (int i = 0; i < frame.maps().length; i++) {
+            anchors.put(frame.maps()[i], id);
+            tileIndices.put(frame.maps()[i], i);
         }
     }
 
@@ -207,7 +233,9 @@ public abstract class ScreenPlayback implements ClientModInitializer {
         }
     }
     private static void reset() {
-        session++; videos.clear(); videoSessions.clear(); pending.clear(); decoded.clear(); revisions.clear(); assembler.reset(); renderedScreens.clear();
+        VoicePlayback.reset(); presentation.reset(); slots.clear(); streams.clear();
+        assembler.reset(); renderedScreens.clear();
+        needsMetadata = true;
         for (int id : new ArrayList<>(textures.keySet())) release(id);
         ticks = 0; level = null;
     }

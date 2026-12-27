@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'ca.saboor.discs'
-version = '0.1.0'
+version = '0.1.4'
 
 def targets = [
     mc12111: ['1.21.11', '0.141.6+1.21.11', 21],
@@ -25,8 +25,17 @@ subprojects {
     group = 'ca.saboor.discs'
     version = rootProject.version
     base.archivesName = "vcb-screen-companion-${target[0]}"
-    repositories { mavenCentral() }
+    repositories {
+        mavenCentral()
+        maven { url = 'https://maven.maxhenkel.de/repository/public'; content { includeGroup 'de.maxhenkel.voicechat' } }
+        maven { url = 'https://repo.plasmoverse.com/releases'; content { includeGroup 'su.plo.voice.api'; includeGroup 'su.plo.voice' } }
+    }
     dependencies {
+        // Voice APIs are supplied by the installed client mods, never bundled.
+        compileOnly 'de.maxhenkel.voicechat:voicechat-api:2.6.0'
+        compileOnly('su.plo.voice.api:client:2.1.17') { transitive = false }
+        compileOnly('su.plo.voice.api:common:2.1.17') { transitive = false }
+        compileOnly('su.plo.voice:protocol:2.1.17') { transitive = false }
         implementation "org.jcodec:jcodec:0.2.5"
         include "org.jcodec:jcodec:0.2.5"
         minecraft "com.mojang:minecraft:${target[0]}"
