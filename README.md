@@ -148,6 +148,8 @@ Available to everyone by default:
 
 `pv.addon.discs.control` – Open and use jukebox playback controls (also requires play permission)
 
+`pv.addon.discs.effect` – Use `/disc effect` with play and control permissions. Each permission also accepts the `vc.addon.discs.` prefix.
+
 # Supported sources
 
 Addon can load audio from:
