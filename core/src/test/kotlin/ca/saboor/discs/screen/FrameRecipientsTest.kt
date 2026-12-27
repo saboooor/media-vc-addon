@@ -4,6 +4,19 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class FrameRecipientsTest {
+    @Test fun `unchanged artwork is resent after a level reset with the same player instance`() {
+        val viewer = java.util.UUID.randomUUID()
+        val subscriptions = ScreenSubscriptions()
+        val routing = FrameRecipients<java.util.UUID>(100) { subscriptions.contains(3, it) }
+        val picture = byteArrayOf(1)
+        val viewers = listOf(viewer)
+        assertEquals(viewers, routing.select(picture, viewers, 0))
+        subscriptions.join(3, viewer)
+        assertTrue(routing.select(picture, viewers, 1).isEmpty())
+        subscriptions.forget(viewer)
+        assertEquals(viewers, routing.select(picture, viewers, 2))
+    }
+
     @Test fun `identical frames skip existing viewers but reach arrivals and returning viewers`() {
         val routing = FrameRecipients<String>(100)
         val frame = byteArrayOf(1)
