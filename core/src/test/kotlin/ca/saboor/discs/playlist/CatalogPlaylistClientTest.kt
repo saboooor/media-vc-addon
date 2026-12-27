@@ -38,6 +38,33 @@ class CatalogPlaylistClientTest {
         assertEquals(listOf("One", "Two"), client.load(CatalogPlaylistClient.parse("https://music.apple.com/ca/playlist/name/pl.abc")!!, "token").map { it.title })
     }
 
+    @Test fun `an Apple Music song relationship is not a playlist wrapper`() {
+        val client = CatalogPlaylistClient { uri, _ ->
+            if (uri.path.endsWith("/tracks")) json("""{"data":[
+                {"type":"songs","relationships":{"albums":{"data":[]}},"attributes":{"name":"Two","artistName":"B"}},
+                {"type":"songs","attributes":null},
+                {"type":"songs","attributes":{"name":"One","artistName":"A"}}
+            ]}""")
+            else json("""{"data":[{"relationships":{"tracks":{
+                "data":[{"type":"songs","attributes":{"name":"One","artistName":"A"}}],
+                "next":"/v1/catalog/ca/playlists/pl.abc/tracks"
+            }}}]}""")
+        }
+        val songs = client.load(CatalogPlaylistClient.parse("https://music.apple.com/ca/playlist/name/pl.abc")!!, "token")
+        assertEquals(listOf("One", "Two", "One"), songs.map { it.title })
+    }
+
+    @Test fun `skip unavailable or incomplete Spotify rows without losing later songs`() {
+        val client = CatalogPlaylistClient { _, _ -> json("""{"items":[
+            {"is_local":true,"item":{"type":"track","name":"Local","artists":[{"name":"A"}]}},
+            {"track":{"type":"track","name":"Blocked","is_playable":false,"artists":[{"name":"B"}]}},
+            {"item":{"type":"track","name":"Missing","artists":null}},
+            {"track":{"type":"track","name":"Good","artists":[null,{"name":"A"},{},{"name":"B"}]}}
+        ]}""") }
+        val songs = client.load(CatalogPlaylistClient.parse("spotify:playlist:abc")!!, "token")
+        assertEquals(listOf(CatalogPlaylistClient.Song("Good", "A, B")), songs)
+    }
+
     @Test fun `pagination never sends credentials to a different host or repeats a page`() {
         for (next in listOf("https://evil.example/steal", "https://api.spotify.com/v1/playlists/abc/items?limit=50")) {
             var calls = 0
