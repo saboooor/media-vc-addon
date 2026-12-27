@@ -86,9 +86,9 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
     fun autoMixEnabled(block: Block) = autoMixSettings[block] ?: false
     fun restoreAutoMix(block: Block, enabled: Boolean) { autoMixSettings[block] = enabled }
     fun toggleAutoMix(block: Block) { restoreAutoMix(block, !autoMixEnabled(block)) }
-    private data class PreparedMix(val disc: ItemStack, val track: AudioTrack, val sections: List<MixFeatures>)
-    private data class MixCommitKey(val controls: PlaybackControls, val nextIdentifier: String, val occurrence: Int,
-                                    val baseRate: Double)
+    private class QueueSnapshot(val discs: List<ItemStack>, val keys: List<QueueTrackKey>, val items: List<QueueItem>)
+    private data class PreparedMix(val key: QueueTrackKey, val track: AudioTrack, val sections: List<MixFeatures>)
+    private data class MixCommitKey(val controls: PlaybackControls, val next: QueueTrackKey, val baseRate: Double)
 
     private val modes = ConcurrentHashMap<Block, Pair<Boolean, Boolean>>()
     fun playbackModes(block: Block) = modes[block] ?: (false to false)
@@ -358,21 +358,28 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
         startChestQueue(block, chest, player)
     }
 
+    // Build track keys and titles on the owning region and reuse them until the queue changes.
+    private fun queueSnapshot(chest: Container?, previous: QueueSnapshot? = null): QueueSnapshot {
+        val contents = chest?.inventory?.contents?.filterNotNull()?.filter { it.isCustomDisc(discHelper) }.orEmpty()
+        if (previous != null && contents == previous.discs) return previous
+        val discs = contents.map { it.clone() }
+        val keys = queueTrackKeys(discs) { it.customDiscIdentifier(discHelper)!! }
+        val items = discs.mapIndexed { index, disc ->
+            val title = disc.itemMeta.lore()?.firstOrNull()?.let { PlainTextComponentSerializer.plainText().serialize(it) }
+            QueueItem(title?.takeIf { it.isNotBlank() } ?: keys[index].identifier,
+                "item/${disc.type.name.lowercase(java.util.Locale.ROOT)}")
+        }
+        return QueueSnapshot(discs, keys, items)
+    }
+
     /** Called only on the inventory's server thread, after the inventory mutation commits. */
     fun startChestQueue(block: Block, chest: Container, player: Player? = null, initialIndex: Int? = null, initialPositionMs: Long = 0L, initiallyPaused: Boolean = false) {
         if (block.type != Material.JUKEBOX || isQueued(block) || jukeboxes.isPlaying(block) ||
             block.asJukebox()?.record?.type != Material.AIR) return
-        val discs = chest.inventory.contents.filterNotNull()
-            .filter { it.isCustomDisc(discHelper) }.map { it.clone() }
-        if (discs.isEmpty()) {
-            return
-        }
-        fun queueItems(discs: List<ItemStack>) = discs.map { disc ->
-            QueueItem(disc.itemMeta.lore()?.firstOrNull()?.let { PlainTextComponentSerializer.plainText().serialize(it) }
-                ?.takeIf { it.isNotBlank() } ?: disc.customDiscIdentifier(discHelper)!!,
-                "item/${disc.type.name.lowercase(java.util.Locale.ROOT)}")
-        }
-        val state = QueueState(queueItems(discs))
+        val initial = queueSnapshot(chest)
+        val discs = initial.discs
+        if (discs.isEmpty()) return
+        val state = QueueState(initial.items)
         crossfadeSettings(block).let { (seconds, last) -> state.crossfadeSeconds = seconds; state.lastCrossfadeSeconds = last }
         val queue = scope.launch(start = CoroutineStart.LAZY) {
             var current: Job? = null
@@ -380,7 +387,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
             var controls = PlaybackControls(initialFilterConfig = jukeboxes.filterConfig(block), initialPositionMs = initialPositionMs)
             if (initiallyPaused) controls.togglePause()
             var oldControls: PlaybackControls? = null
-            var liveDiscs = discs
+            var live = initial
             val order = ChestQueueOrder()
             var index = (initialIndex ?: jumpTargets.remove(block))?.takeIf { it in discs.indices }
                 ?: order.next(discs.size, -1, false, playbackModes(block).second) ?: return@launch
@@ -399,42 +406,39 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
             var fadeOutMs = 0L
             val mixCommitment = ca.saboor.discs.audio.MixPlanCommitment<MixCommitKey>()
             var preparing: Deferred<PreparedMix?>? = null
-            var preparingDisc: ItemStack? = null
+            var preparingKey: QueueTrackKey? = null
             var preparingForAutoMix = false
-            var preparationFailed = false
             fun fadeDuration() = if (autoMixEnabled(block)) 2_000L else state.crossfadeSeconds * 1_000L
             fun prepare(target: Int) {
-                val disc = liveDiscs.getOrNull(target) ?: return
+                val key = live.keys.getOrNull(target) ?: return
                 val analyze = autoMixEnabled(block)
-                if (preparing != null && preparingDisc == disc && preparingForAutoMix == analyze) return
+                if (preparing != null && preparingKey == key && preparingForAutoMix == analyze) return
                 preparing?.cancel()
-                preparingDisc = disc.clone()
+                preparingKey = key
                 preparingForAutoMix = analyze
-                preparationFailed = false
                 preparing = async(Dispatchers.IO) {
                     try {
                         val track = withTimeout(15_000L) {
-                            audioPlayerManager.getTrack(disc.customDiscIdentifier(discHelper)!!).await()
+                            audioPlayerManager.getTrack(key.identifier).await()
                         }
                         audioPlayerManager.prepareSongEdges(track)
                         // No beat estimate is a normal fallback; a decoder/load exception is a failed song.
                         val features = if (analyze) audioPlayerManager.analyzeMixSections(track) else emptyList()
-                        PreparedMix(disc, track, features)
+                        PreparedMix(key, track, features)
                     } catch (e: CancellationException) {
                         if (e !is TimeoutCancellationException) throw e
-                        preparationFailed = true
                         null
                     } catch (e: Exception) {
                         // Retry through normal playback for a useful error, without erasing a valid URL.
-                        preparationFailed = true
-                        audioPlayerManager.reportPlaybackFailure(disc.customDiscIdentifier(discHelper)!!,
+                        ensureActive()
+                        audioPlayerManager.reportPlaybackFailure(key.identifier,
                             PlaybackFailure.message(e, "Next-song preload failed"), e, "Next-song preload")
                         null
                     }
                 }
             }
-            suspend fun prepared(target: Int): PreparedMix? =
-                if (preparingDisc == liveDiscs.getOrNull(target) && preparing?.isCompleted == true) preparing?.await() else null
+            fun completedPreparation(target: Int) =
+                preparing?.takeIf { it.isCompleted && preparingKey == live.keys.getOrNull(target) }
             suspend fun intact() = suspendSyncAt(block.location, voiceServer, plugin) {
                 block.type == Material.JUKEBOX && chest.block.state.playlistContainer() != null &&
                     block.asJukebox()?.record?.type == Material.AIR
@@ -445,7 +449,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         block.asJukebox()?.record?.type != Material.AIR || (!overlap && jukeboxes.isPlaying(block))) null
                     else {
                         state.currentIndex = index
-                        val disc = discOverride ?: liveDiscs.getOrNull(index) ?: return@suspendSyncAt null
+                        val disc = discOverride ?: live.discs.getOrNull(index) ?: return@suspendSyncAt null
                         activeDisc = disc
                         jukeboxes.playChestTrack(disc.customDiscIdentifier(discHelper)!!, block, disc.itemMeta,
                             player, controls = nextControls, overlap = overlap, preparedTrack = prepared?.track)
@@ -459,7 +463,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                 controls.transitionPartner = null
                 current = old; controls = oldState
                 activeDisc = outgoingDisc ?: activeDisc
-                index = remapQueueIndex(liveDiscs, liveDiscs, outgoingIndex, activeDisc)
+                index = remapQueueIndex(live.discs, live.discs, outgoingIndex, activeDisc)
                 state.currentIndex = index
                 outgoing = null; oldControls = null; outgoingDisc = null; envelope = null
                 controls.setMixBassGain(1.0)
@@ -476,7 +480,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                 if (controls.sentAudioMs == 0L && outgoing != null) recoverOutgoing()
                 controls.transitionPartner = null
                 outgoing?.cancelAndJoin(); outgoing = null; oldControls = null
-                val ready = prepared(target)
+                val ready = completedPreparation(target)?.await()
                 val incomingFeatures = ready?.let { AutoMix.chooseSection(controls.mixAnalysis.snapshot(), it.sections,
                     it.track.duration, controls.filterConfig.speed * controls.filterConfig.tempo) }
                 val mixPlan = plan ?: if (autoMixEnabled(block) && incomingFeatures != null)
@@ -511,7 +515,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                     outgoingDisc = previousDisc; outgoingIndex = previousIndex
                     controls = nextControls; current = next
                 }
-                preparing?.cancel(); preparing = null; preparingDisc = null
+                preparing?.cancel(); preparing = null; preparingKey = null
                 index = target; fadeOutStart = null; haltAtEnd = false; recoveryGain = 1.0; recoveryTempo = 1.0
                 return true
             }
@@ -527,7 +531,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         val resumed = controls.copyForRestart()
                         val resumeDisc = activeDisc
                         controls.transitionPartner = null
-                        preparing?.cancelAndJoin(); preparing = null; preparingDisc = null; preparationFailed = false
+                        preparing?.cancelAndJoin(); preparing = null; preparingKey = null
                         current?.cancelAndJoin()
                         outgoing?.cancelAndJoin(); outgoing = null; oldControls = null; outgoingDisc = null; envelope = null
                         mixCommitment.clear()
@@ -543,31 +547,28 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                     if (++refreshTicks >= 40 || dirtyInventories.remove(block) || current?.isActive != true) {
                         refreshTicks = 0
                         val updated = suspendSyncAt(block.location, voiceServer, plugin) {
-                            chest.block.state.playlistContainer()?.inventory?.contents?.filterNotNull()
-                                ?.filter { it.isCustomDisc(discHelper) }?.let { items ->
-                                    if (items == liveDiscs) liveDiscs else items.map { it.clone() }
-                                } ?: emptyList()
+                            queueSnapshot(chest.block.state.playlistContainer(), live)
                         }
-                        if (updated != liveDiscs) {
+                        if (updated !== live) {
                             val oldIndex = index
-                            index = remapQueueIndex(liveDiscs, updated, oldIndex, activeDisc)
-                            if (index < 0 && oldIndex >= 0) removedNextIndex = oldIndex.coerceAtMost(updated.size)
+                            index = remapQueueIndex(live.discs, updated.discs, oldIndex, activeDisc)
+                            if (index < 0 && oldIndex >= 0) removedNextIndex = oldIndex.coerceAtMost(updated.discs.size)
                             jumpTargets.computeIfPresent(block) { _, target ->
-                                liveDiscs.getOrNull(target)?.let { disc ->
-                                    remapQueueIndex(liveDiscs, updated, target, disc).takeIf { it >= 0 }
+                                live.discs.getOrNull(target)?.let { disc ->
+                                    remapQueueIndex(live.discs, updated.discs, target, disc).takeIf { it >= 0 }
                                 }
                             }
-                            outgoingDisc?.let { outgoingIndex = remapQueueIndex(liveDiscs, updated, outgoingIndex, it) }
+                            outgoingDisc?.let { outgoingIndex = remapQueueIndex(live.discs, updated.discs, outgoingIndex, it) }
                             order.reset()
-                            preparing?.cancel(); preparing = null; preparingDisc = null
-                            liveDiscs = updated
-                            state.items = queueItems(updated)
+                            preparing?.cancel(); preparing = null; preparingKey = null
+                            live = updated
+                            state.items = updated.items
                             state.currentIndex = index
                         }
                     }
                     var playing = current ?: break
                     if (skipping.remove(block)) {
-                        val target = jumpTargets.remove(block) ?: order.next(liveDiscs.size, index,
+                        val target = jumpTargets.remove(block) ?: order.next(live.discs.size, index,
                             playbackModes(block).first, playbackModes(block).second, removedNextIndex)
                         if (target == null) {
                             if (controls.sentAudioMs == 0L && outgoing != null) recoverOutgoing()
@@ -636,7 +637,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         if (playing.isCancelled || haltAtEnd) break
                         // Keep failed discs intact and stop rather than retrying the same queue indefinitely.
                         if (controls.failure != null) break
-                        val target = order.next(liveDiscs.size, index, playbackModes(block).first,
+                        val target = order.next(live.discs.size, index, playbackModes(block).first,
                             playbackModes(block).second, removedNextIndex) ?: break
                         if (!transition(target, null, true)) break
                         continue
@@ -646,7 +647,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         controls.autoMixStatus = if (outgoing != null) "AutoMix: transition in progress" else "AutoMix: no next transition"
                         continue
                     }
-                    val nextIndex = order.peek(liveDiscs.size, index, playbackModes(block).first,
+                    val nextIndex = order.peek(live.discs.size, index, playbackModes(block).first,
                         playbackModes(block).second, removedNextIndex)
                     if (nextIndex == null) {
                         mixCommitment.clear()
@@ -659,7 +660,8 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                     // so listeners can see a promising match before the fade approaches.
                     if (controls.duration > 0 && remaining > 0 &&
                         (autoMixEnabled(block) || fadeDuration() > 0 && remaining <= 45_000)) prepare(nextIndex)
-                    val ready = prepared(nextIndex)
+                    val preparation = completedPreparation(nextIndex)
+                    val ready = preparation?.await()
                     val incomingFeatures = ready?.let { AutoMix.chooseSection(controls.mixAnalysis.snapshot(), it.sections,
                         it.track.duration, controls.filterConfig.speed * controls.filterConfig.tempo) }
                     val candidatePlan = if (autoMixEnabled(block)) AutoMix.plan(controls.duration,
@@ -667,9 +669,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         controls.filterConfig.speed * controls.filterConfig.tempo)
                         else MixPlan((controls.duration - fadeDuration()).coerceAtLeast(0), fadeDuration())
                     val context = ready?.takeIf { autoMixEnabled(block) && controls.seekable && !controls.isStream }?.let {
-                        MixCommitKey(controls, it.disc.customDiscIdentifier(discHelper)!!,
-                            liveDiscs.take(nextIndex).count { disc -> disc.customDiscIdentifier(discHelper) == it.disc.customDiscIdentifier(discHelper) },
-                            controls.filterConfig.speed * controls.filterConfig.tempo)
+                        MixCommitKey(controls, it.key, controls.filterConfig.speed * controls.filterConfig.tempo)
                     }
                     val committedPlan = mixCommitment.resolve(context, candidatePlan)
                     val committedSection = ready?.sections?.minByOrNull {
@@ -683,7 +683,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                         controls.seekable && !controls.isStream && remaining > 0
                     controls.autoMixStatus = when {
                         !controls.seekable || controls.isStream -> "AutoMix: unavailable for live/non-seekable audio"
-                        preparationFailed -> "AutoMix: next-song preload failed; retrying on playback"
+                        preparation != null && ready == null -> "AutoMix: next-song preload failed; retrying on playback"
                         ready == null -> "AutoMix: analyzing next song"
                         plan.beatAligned -> plan.readyDescription
                         incomingFeatures == null -> "AutoMix: intro analysis unavailable; smooth fade"
@@ -695,7 +695,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener) : SubCommand(
                     if (controls.paused) continue
                     if (plan.durationMs > 0 && controls.seekable && !controls.isStream && controls.duration > 0 &&
                         controls.position >= plan.startMs && remaining > 0) {
-                        val target = order.next(liveDiscs.size, index, playbackModes(block).first,
+                        val target = order.next(live.discs.size, index, playbackModes(block).first,
                             playbackModes(block).second, removedNextIndex) ?: continue
                         if (!transition(target, plan, false)) break
                     }
