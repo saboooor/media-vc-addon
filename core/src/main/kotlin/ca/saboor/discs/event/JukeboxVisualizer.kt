@@ -2,7 +2,7 @@ package ca.saboor.discs.event
 
 import ca.saboor.discs.utils.playlistContainer
 import ca.saboor.discs.PlaybackControls
-import ca.saboor.discs.utils.extend.suspendSyncAt
+import ca.saboor.discs.utils.extend.updateByChunk
 import ca.saboor.discs.visualizer.SpeakerDriver
 import ca.saboor.discs.visualizer.SpeakerEnvelope
 import ca.saboor.discs.visualizer.VisualizerFacing
@@ -24,10 +24,6 @@ import org.bukkit.entity.Player
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
-import org.bukkit.event.block.BlockBreakEvent
-import org.bukkit.event.block.BlockExplodeEvent
-import org.bukkit.event.block.BlockPlaceEvent
-import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.world.ChunkUnloadEvent
 import org.bukkit.inventory.EquipmentSlot
 import org.bukkit.inventory.ItemStack
@@ -65,7 +61,9 @@ class JukeboxVisualizer(private val jukeboxes: JukeboxEventListener) : Listener,
     private fun collection(block: Block) = settings.computeIfAbsent(block) { VisualizerInstances() }
     fun restore(block: Block, instances: List<VisualizerInstance>) { remove(block); collection(block).restore(instances) }
     fun clearSettings(block: Block) { remove(block); settings.remove(block) }
-    fun instances(block: Block) = collection(block).snapshot
+    private val defaultInstances = VisualizerInstances().snapshot
+    fun hasSettings(block: Block) = settings.containsKey(block)
+    fun instances(block: Block) = settings[block]?.snapshot ?: defaultInstances
     fun add(block: Block, kind: VisualizerKind) = collection(block).add(kind)
     fun delete(block: Block, id: Int) { collection(block).remove(id) }
     fun toggle(block: Block, id: Int) { collection(block).update(id) { it.copy(enabled = !it.enabled) } }
@@ -80,15 +78,16 @@ class JukeboxVisualizer(private val jukeboxes: JukeboxEventListener) : Listener,
         if (!supported) return
         updater = scope.launch {
             while (isActive) {
+                val started = System.nanoTime()
                 val blocks = HashSet(groups.keys)
                 blocks.addAll(editing.keys)
                 for (block in jukeboxes.controlsByBlock.keys)
                     if (settings[block]?.snapshot?.any { it.enabled } == true) blocks.add(block)
-                for (block in blocks) suspendSyncAt(block.location, voiceServer, plugin) {
-                    if (!block.world.isChunkLoaded(block.x shr 4, block.z shr 4)) return@suspendSyncAt
+                blocks.updateByChunk(voiceServer, plugin) { block ->
+                    if (!block.world.isChunkLoaded(block.x shr 4, block.z shr 4)) return@updateByChunk
                     val controls = jukeboxes.controlsByBlock[block]
                     val group = groups.computeIfAbsent(block) { Group() }
-                    val snapshot = settings[block]?.snapshot.orEmpty()
+                    val snapshot = instances(block)
                     val editingId = editing[block]
                     if (group.snapshot !== snapshot || group.editingId != editingId) {
                         group.snapshot = snapshot
@@ -101,7 +100,7 @@ class JukeboxVisualizer(private val jukeboxes: JukeboxEventListener) : Listener,
                     val specs = group.specs
                     if (specs.isEmpty() || (controls == null && !editing.containsKey(block)) || block.type != Material.JUKEBOX) {
                         remove(block)
-                        return@suspendSyncAt
+                        return@updateByChunk
                     }
                     if (group.controls !== controls) group.controls?.setVisualizing(false)
                     group.controls = controls
@@ -112,7 +111,7 @@ class JukeboxVisualizer(private val jukeboxes: JukeboxEventListener) : Listener,
                         group.visibilityChecked = now
                     }
                     controls?.setVisualizing(group.visible)
-                    if (!group.visible) return@suspendSyncAt
+                    if (!group.visible) return@updateByChunk
                     val levels = controls?.spectrum?.levels ?: emptyLevels
                     var bass = 0f
                     for (i in 0 until minOf(5, levels.size)) bass = maxOf(bass, levels[i])
@@ -148,7 +147,7 @@ class JukeboxVisualizer(private val jukeboxes: JukeboxEventListener) : Listener,
                         display.spec = spec
                     }
                 }
-                delay(50)
+                delay((50L - (System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L))
             }
         }
     }
@@ -156,7 +155,7 @@ class JukeboxVisualizer(private val jukeboxes: JukeboxEventListener) : Listener,
     private fun create(block: Block, spec: VisualizerInstance): Display {
         val entities = mutableListOf<Entity>()
         try {
-            val y = if (block.getRelative(0, 1, 0).state.playlistContainer() != null) 2.1 else 1.1
+            val y = if (block.getRelative(0, 1, 0).getState(false).playlistContainer() != null) 2.1 else 1.1
             repeat(if (spec.kind == VisualizerKind.BARS) 16 else SpeakerDriver.parts.size) { index ->
                 val entity = block.world.spawnEntity(block.location.add(0.5, y, 0.5), type!!)
                 entities += entity

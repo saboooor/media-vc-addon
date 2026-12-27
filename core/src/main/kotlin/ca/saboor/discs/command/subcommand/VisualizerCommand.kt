@@ -4,6 +4,8 @@ import ca.saboor.discs.utils.playlistContainer
 import ca.saboor.discs.event.JukeboxProgressDisplay
 import ca.saboor.discs.event.JukeboxVisualizer
 import ca.saboor.discs.utils.EditingWand
+import ca.saboor.discs.utils.extend.inBatches
+import ca.saboor.discs.utils.extend.suspendSyncFor
 import ca.saboor.discs.utils.extend.suspendSyncAt
 import ca.saboor.discs.visualizer.VisualizerFacing
 import ca.saboor.discs.visualizer.VisualizerInstance
@@ -36,8 +38,10 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
     override val name = "visualizer"
     override val permissions = listOf("control" to PermissionDefault.TRUE)
     private val holograms: JukeboxProgressDisplay? by getterOrNull<JukeboxProgressDisplay>()
-    private class Editor(val block: Block, var id: Int, val hologram: Boolean = false, val queueHologram: Boolean = false) {
-        var grabbed = false
+    private class Editor(val block: Block, @Volatile var id: Int, val hologram: Boolean = false, val queueHologram: Boolean = false) {
+        @Volatile var grabbed = false
+        @Volatile lateinit var base: Vector
+        @Volatile var actionBar: Component? = null
         var distance = 4.0
         var grabOffset = Vector()
         var expires = System.currentTimeMillis() + 300_000L
@@ -49,8 +53,20 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
             (sender.hasPermission("pv.addon.discs.play") || sender.hasPermission("vc.addon.discs.play"))
 
     private fun message(player: Player, text: String) = player.sendMessage(Component.text(text, NamedTextColor.YELLOW))
-    private fun anchor(block: Block, spec: VisualizerInstance) = block.location.add(0.5 + spec.layout.x,
-        (if (block.getRelative(0, 1, 0).state.playlistContainer() != null) 2.1 else 1.1) + spec.layout.y, 0.5 + spec.layout.z).toVector()
+    private fun base(editor: Editor): Vector {
+        val block = editor.block
+        return if (editor.hologram) JukeboxProgressDisplay.getBaseDisplayLocation(block)
+            .add(0.0, if (editor.queueHologram) 1.4 else 0.0, 0.0).toVector()
+        else block.location.add(0.5, if (block.getRelative(0, 1, 0).getState(false).playlistContainer() != null) 2.1 else 1.1, 0.5).toVector()
+    }
+
+    private fun anchor(editor: Editor, spec: VisualizerInstance) = editor.base.clone()
+        .add(Vector(spec.layout.x.toDouble(), spec.layout.y.toDouble(), spec.layout.z.toDouble()))
+
+    private fun hologramCenter(editor: Editor): Vector? {
+        val offset = holograms?.getOffset(editor.block, editor.queueHologram) ?: return null
+        return editor.base.clone().add(Vector(offset.x, offset.y, offset.z))
+    }
     private fun select(editor: Editor, id: Int) {
         editor.id = id
         editor.grabbed = false
@@ -70,9 +86,10 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
         finish(player)
         if (!equipWand(player)) return
         val editor = Editor(block, 0, hologram = true, queueHologram = queue)
+        editor.base = base(editor)
         editors[player.uniqueId] = editor
         holograms?.setEditing(block, true, queue)
-        holograms?.getDisplayLocation(block, queue)?.toVector()?.let { grab(player, editor, it) }
+        hologramCenter(editor)?.let { grab(player, editor, it) }
         message(player, "Hologram grabbed. Right-click: place/grab. Look around to move. Scroll: distance. Sneak while moving: snap to grid. Sneak-right-click: finish.")
     }
 
@@ -86,9 +103,10 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
             ?: visualizers.instances(block).firstOrNull()?.id ?: visualizers.add(block, VisualizerKind.BARS) ?: return
         if (!equipWand(player)) return
         val editor = Editor(block, id)
+        editor.base = base(editor)
         editors[player.uniqueId] = editor
         select(editor, id)
-        visualizers.instances(block).firstOrNull { it.id == id }?.let { grab(player, editor, anchor(block, it)) }
+        visualizers.instances(block).firstOrNull { it.id == id }?.let { grab(player, editor, anchor(editor, it)) }
         message(player, "Visualizer grabbed. Right-click: place/grab. Look around to move. Scroll: size (or distance while grabbed). Sneak-scroll: width. Swap hands: rotate.")
         message(player, "Left-click: select aimed visualizer (sneak-click cycles). Sneak-right-click: finish.")
     }
@@ -121,7 +139,7 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
             val target = player.getTargetBlockExact(6)
             val block = when {
                 target?.type == Material.JUKEBOX -> target
-                target != null && target.state.playlistContainer() != null && target.getRelative(0, -1, 0).type == Material.JUKEBOX -> target.getRelative(0, -1, 0)
+                target != null && target.getState(false).playlistContainer() != null && target.getRelative(0, -1, 0).type == Material.JUKEBOX -> target.getRelative(0, -1, 0)
                 else -> null
             } ?: run { message(player, "Look at a jukebox or its chest/shulker box within 6 blocks."); return }
             editVisualizer(player, block)
@@ -167,8 +185,7 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
         player.gameMode != GameMode.SPECTATOR && player.world == editor.block.world &&
         player.location.distanceSquared(editor.block.location) <= 1024 &&
         player.inventory.itemInMainHand.type == Material.STICK &&
-        editor.block.world.isChunkLoaded(editor.block.x shr 4, editor.block.z shr 4) &&
-        editor.block.type == Material.JUKEBOX && System.currentTimeMillis() < editor.expires
+        System.currentTimeMillis() < editor.expires
 
     @EventHandler(priority = EventPriority.HIGH)
     fun onInteract(event: PlayerInteractEvent) {
@@ -184,8 +201,8 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
         editor.expires = System.currentTimeMillis() + 300_000L
         if (right) {
             if (player.isSneaking) { finish(player); return }
-            val center = if (editor.hologram) holograms?.getDisplayLocation(editor.block, editor.queueHologram)?.toVector()
-                else visualizers.instances(editor.block).firstOrNull { it.id == editor.id }?.let { anchor(editor.block, it) }
+            val center = if (editor.hologram) hologramCenter(editor)
+                else visualizers.instances(editor.block).firstOrNull { it.id == editor.id }?.let { anchor(editor, it) }
             if (center != null) grab(player, editor, center)
         } else if (editor.hologram) {
             // Left click releases the hologram without changing its position.
@@ -195,7 +212,7 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
             val eye = player.eyeLocation.toVector()
             val direction = player.eyeLocation.direction
             val aimed = visualizers.instances(editor.block).mapNotNull { spec ->
-                val delta = anchor(editor.block, spec).add(Vector(0.0, 0.65, 0.0)).subtract(eye)
+                val delta = anchor(editor, spec).add(Vector(0.0, 0.65, 0.0)).subtract(eye)
                 val distance = delta.dot(direction)
                 val radius = if (spec.kind == VisualizerKind.BARS) 1.4 * spec.layout.width else spec.layout.width.toDouble()
                 if (distance > 0 && delta.clone().subtract(direction.clone().multiply(distance)).lengthSquared() <= radius * radius) spec to distance else null
@@ -226,43 +243,66 @@ class VisualizerCommand(private val visualizers: JukeboxVisualizer) : SubCommand
     }
     @EventHandler fun onQuit(event: PlayerQuitEvent) { finish(event.player) }
 
+    private data class Edit(val id: Int, val point: Vector?, val snap: Boolean)
+
+    private suspend fun update(uuid: UUID, editor: Editor) {
+        val player = Bukkit.getPlayer(uuid)
+        if (player == null) {
+            if (editors.remove(uuid, editor)) {
+                if (editor.hologram) holograms?.let { it.saveOffsets(); it.setEditing(editor.block, false, editor.queueHologram) }
+                else visualizers.setEditing(editor.block, null)
+            }
+            return
+        }
+        val edit = suspendSyncFor(player, voiceServer, plugin) {
+            if (editors[uuid] !== editor) return@suspendSyncFor null
+            if (!valid(player, editor)) { finish(player); return@suspendSyncFor null }
+            editor.actionBar?.let(player::sendActionBar)
+            val eye = player.eyeLocation
+            val point = if (editor.grabbed) eye.toVector().add(eye.direction.multiply(editor.distance)).add(editor.grabOffset) else null
+            Edit(editor.id, point, player.isSneaking)
+        } ?: return
+        val block = editor.block
+        val message = suspendSyncAt(block.location, voiceServer, plugin) {
+            if (editors[uuid] !== editor || editor.id != edit.id || editor.grabbed != (edit.point != null))
+                return@suspendSyncAt ""
+            if (!block.world.isChunkLoaded(block.x shr 4, block.z shr 4) || block.type != Material.JUKEBOX)
+                return@suspendSyncAt null
+            val base = base(editor)
+            editor.base = base
+            fun snap(value: Double) = if (edit.snap) round(value * 4) / 4 else value
+            if (editor.hologram) {
+                edit.point?.let { point ->
+                    val offset = point.clone().subtract(base)
+                    fun clamp(value: Double) = snap(value).coerceIn(-HologramRequest.LIMIT, HologramRequest.LIMIT)
+                    holograms?.setOffset(block, clamp(offset.x), clamp(offset.y), clamp(offset.z), persist = false, queue = editor.queueHologram)
+                }
+                "Hologram · ${if (edit.point != null) "MOVING · scroll: distance · sneak: snap" else "Right-click to grab"} · sneak-right-click: finish"
+            } else {
+                val spec = visualizers.instances(block).firstOrNull { it.id == edit.id } ?: return@suspendSyncAt null
+                edit.point?.let { point ->
+                    val relative = point.clone().subtract(base)
+                    visualizers.adjustLayout(block, edit.id, dx = snap(relative.x).toFloat() - spec.layout.x,
+                        dy = snap(relative.y).toFloat() - spec.layout.y, dz = snap(relative.z).toFloat() - spec.layout.z)
+                }
+                "#${spec.id} ${spec.kind.label} · ${if (edit.point != null) "MOVING" else "Selected"} · ${spec.facing} · ${spec.layout.width}×${spec.layout.height} · sneak-right-click to finish"
+            }
+        }
+        if (message == null) {
+            suspendSyncFor(player, voiceServer, plugin) {
+                if (editors[uuid] === editor && editor.id == edit.id) finish(player)
+            }
+        } else if (message.isNotEmpty() && editor.id == edit.id) {
+            editor.actionBar = Component.text(message, NamedTextColor.AQUA)
+        }
+    }
+
     fun start() {
         updater = scope.launch {
             while (isActive) {
-                for ((uuid, editor) in editors) suspendSyncAt(editor.block.location, voiceServer, plugin) {
-                    val player = Bukkit.getPlayer(uuid)
-                    if (player == null) {
-                        if (editors.remove(uuid, editor)) {
-                            if (editor.hologram) holograms?.let { it.saveOffsets(); it.setEditing(editor.block, false, editor.queueHologram) } else visualizers.setEditing(editor.block, null)
-                        }
-                        return@suspendSyncAt
-                    }
-                    if (!valid(player, editor)) { finish(player); return@suspendSyncAt }
-                    if (editor.hologram) {
-                        val display = holograms ?: return@suspendSyncAt
-                        if (editor.grabbed) {
-                            val point = player.eyeLocation.toVector().add(player.eyeLocation.direction.multiply(editor.distance)).add(editor.grabOffset)
-                            val base = JukeboxProgressDisplay.getBaseDisplayLocation(editor.block).add(0.0, if (editor.queueHologram) 1.4 else 0.0, 0.0).toVector()
-                            val offset = point.subtract(base)
-                            fun snap(value: Double) = (if (player.isSneaking) round(value * 4) / 4 else value).coerceIn(-HologramRequest.LIMIT, HologramRequest.LIMIT)
-                            display.setOffset(editor.block, snap(offset.x), snap(offset.y), snap(offset.z), persist = false, queue = editor.queueHologram)
-                        }
-                        player.sendActionBar(Component.text("Hologram · ${if (editor.grabbed) "MOVING · scroll: distance · sneak: snap" else "Right-click to grab"} · sneak-right-click: finish", NamedTextColor.AQUA))
-                        return@suspendSyncAt
-                    }
-                    val spec = visualizers.instances(editor.block).firstOrNull { it.id == editor.id }
-                    if (spec == null) { finish(player); return@suspendSyncAt }
-                    if (editor.grabbed) {
-                        val point = player.eyeLocation.toVector().add(player.eyeLocation.direction.multiply(editor.distance)).add(editor.grabOffset)
-                        val base = anchor(editor.block, spec).subtract(Vector(spec.layout.x.toDouble(), spec.layout.y.toDouble(), spec.layout.z.toDouble()))
-                        val relative = point.subtract(base)
-                        fun snap(value: Double) = if (player.isSneaking) (round(value * 4) / 4).toFloat() else value.toFloat()
-                        visualizers.adjustLayout(editor.block, editor.id, dx = snap(relative.x) - spec.layout.x,
-                            dy = snap(relative.y) - spec.layout.y, dz = snap(relative.z) - spec.layout.z)
-                    }
-                    player.sendActionBar(Component.text("#${spec.id} ${spec.kind.label} · ${if (editor.grabbed) "MOVING" else "Selected"} · ${spec.facing} · ${spec.layout.width}×${spec.layout.height} · sneak-right-click to finish", NamedTextColor.AQUA))
-                }
-                delay(100)
+                val start = System.nanoTime()
+                editors.entries.inBatches { (uuid, editor) -> update(uuid, editor) }
+                delay((100 - (System.nanoTime() - start) / 1_000_000).coerceAtLeast(1))
             }
         }
     }
