@@ -1,6 +1,9 @@
 package ca.saboor.discs.screen.companion;
 
+import java.nio.ByteBuffer;
 import java.util.*;
+import org.jcodec.codecs.h264.H264Encoder;
+import org.jcodec.common.model.Picture;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -39,6 +42,39 @@ class H264VideoDecoderTest {
         }
         assertEquals(20, count);
     }
+    @Test void laterKeyframesDoNotOverwritePixelsWaitingForUpload() throws Exception {
+        var decoder = new H264VideoDecoder();
+        var encoded = frames();
+        var first = decoder.decode(encoded.get(0));
+        assertNotNull(first);
+        var original = first.pixels().clone();
+        var next = decoder.decode(encoded.get(10));
+        assertNotNull(next);
+        assertNotNull(decoder.decode(encoded.get(11)));
+        assertNotSame(first.pixels(), next.pixels());
+        assertArrayEquals(original, first.pixels());
+        assertArrayEquals(new H264VideoDecoder().decode(frames().get(10)).pixels(), next.pixels());
+    }
+
+    @Test void scratchPicturesFollowPaddedDimensionsAcrossStreamChanges() {
+        var decoder = new H264VideoDecoder();
+        int stream = 0;
+        for (var size : new int[][] {{96, 64}, {94, 62}, {80, 64}, {80, 48}, {96, 48}}) {
+            int width = size[0], height = size[1];
+            var encoder = H264Encoder.createH264Encoder();
+            var picture = Picture.create(width, height, encoder.getSupportedColorSpaces()[0]);
+            var data = encoder.encodeIDRFrame(picture, ByteBuffer.allocate(encoder.estimateBufferSize(picture)));
+            byte[] bytes = new byte[data.remaining()];
+            data.get(bytes);
+            var image = decoder.decode(new FrameAssembler.Frame(10, 1, 1, new int[]{10}, bytes,
+                    1, width, height, ++stream, 0, true));
+            assertNotNull(image);
+            assertEquals(width, image.width());
+            assertEquals(height, image.height());
+            assertEquals(width * height, image.pixels().length);
+        }
+    }
+
     @Test void gapAndLateJoinWaitForNextKeyframe() throws Exception {
         var frames = frames(); var decoder = new H264VideoDecoder();
         assertNull(decoder.decode(frames.get(1)));
