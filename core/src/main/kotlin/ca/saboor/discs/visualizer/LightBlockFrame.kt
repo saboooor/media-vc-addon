@@ -9,4 +9,11 @@ internal class LightBlockFrame(blocks: Map<Position, String>) {
     val sections = this.blocks.entries.groupBy { (pos, _) ->
         Section(pos.world, pos.x shr 4, pos.y shr 4, pos.z shr 4)
     }
+
+    fun changed(section: Section, previous: LightBlockFrame): Boolean {
+        if (this === previous) return false
+        val entries = sections[section].orEmpty()
+        return entries.size != previous.sections[section].orEmpty().size ||
+            entries.any { (pos, data) -> previous.blocks[pos] != data }
+    }
 }
