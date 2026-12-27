@@ -11,6 +11,8 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -459,7 +461,7 @@ class ScreenManager : PluginKoinComponent {
             playbacks.begin(lower, startPositionMs)
         }
 
-        scope.launch(Dispatchers.IO) {
+        val resolution = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val stage = java.util.concurrent.atomic.AtomicReference("Resolving video source")
             val started = System.nanoTime()
             val progress = launch {
@@ -502,8 +504,9 @@ class ScreenManager : PluginKoinComponent {
                 )
                 val externalVideo = externalYoutube?.let { extractor ->
                     try {
-                        extractor.video(videoId!!, requestedVideoSize.height)
+                        runInterruptible { extractor.video(videoId!!, requestedVideoSize.height) }
                     } catch (e: Exception) {
+                        ensureActive()
                         plugin.slF4JLogger.warn("yt-dlp video extraction failed for screen '${screen.name}'; displaying artwork if available")
                         null
                     }
@@ -521,7 +524,7 @@ class ScreenManager : PluginKoinComponent {
                 val resolvedUrl = if (externalYoutube != null) externalVideo?.url ?: fallbackImg.orEmpty()
                 else if (jellyfin != null && jfClient != null) {
                     jfClient.videoStreamUrl(jellyfin.first.session, jellyfin.second.mediaId, jfVideoMaxHeight, playbackPositionMs?.invoke() ?: 0L)
-                } else VideoSourceResolver.resolveVideoUrl(
+                } else runInterruptible { VideoSourceResolver.resolveVideoUrl(
                     identifier = identifier,
                     audioPlayerManager = audioPlayerManager,
                     ytdlpPath = config.screen.ytdlpPath,
@@ -529,10 +532,13 @@ class ScreenManager : PluginKoinComponent {
                     isYouTubeMusic = isYouTubeMusic,
                     highResolution = requestedVideoSize.height > screen.totalHeightPixels,
                     maxVideoHeight = requestedVideoSize.height
-                )
+                ) }
 
-                stage.set("Preparing video decoder")
-                val resolvedFfmpegPath = FFmpegResolver.resolve(
+                ensureActive()
+                if (resolvedUrl.isBlank()) return@launch
+                val artwork = resolvedUrl == fallbackImg || VideoPlayer.isImageUrl(resolvedUrl)
+                stage.set(if (artwork) "Loading artwork" else "Preparing video decoder")
+                val resolvedFfmpegPath = if (artwork) null else FFmpegResolver.resolve(
                     dataFolder = plugin.dataFolder,
                     configuredPath = config.screen.ffmpegPath,
                     autoInstall = config.screen.autoInstallFfmpeg,
@@ -588,8 +594,13 @@ class ScreenManager : PluginKoinComponent {
                     request.start(videoPlayer)
                 }
                 if (jellyfin != null) {
-                    val tracks = try { JellyfinClient().getSubtitleTracks(jellyfin.first.session, jellyfin.second.mediaId) }
-                        catch (_: Exception) { plugin.slF4JLogger.warn("Could not list subtitles for screen '${screen.name}'."); emptyList() }
+                    val tracks = try {
+                        runInterruptible { JellyfinClient().getSubtitleTracks(jellyfin.first.session, jellyfin.second.mediaId) }
+                    } catch (_: Exception) {
+                        ensureActive()
+                        plugin.slF4JLogger.warn("Could not list subtitles for screen '${screen.name}'.")
+                        emptyList()
+                    }
                     synchronized(playbackLock) {
                         if (shuttingDown || playbacks[lower] !== request) return@launch
                         if (tracks.isEmpty()) return@synchronized
@@ -608,6 +619,14 @@ class ScreenManager : PluginKoinComponent {
                 }
             }
         }
+        synchronized(playbackLock) {
+            if (playbacks[lower] !== request) {
+                resolution.cancel()
+                return
+            }
+            request.resolution = resolution
+        }
+        resolution.start()
     }
 
     fun stopVideo(screen: Screen) {
