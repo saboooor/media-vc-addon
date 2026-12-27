@@ -1,11 +1,13 @@
 package ca.saboor.discs.screen
 
+import kotlinx.coroutines.Job
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /** ScreenManager serializes lifecycle changes. Packet and progress readers can inspect the current player directly. */
 internal class ScreenPlaybacks(private val stopSubtitles: (String) -> Unit) {
     class Request(var positionMs: Long) {
+        var resolution: Job? = null
         @Volatile var player: VideoPlayer? = null
         @Volatile var paused = false
             set(value) {
@@ -37,7 +39,9 @@ internal class ScreenPlaybacks(private val stopSubtitles: (String) -> Unit) {
     }
 
     fun stop(name: String) {
-        val player = requests.remove(name)?.player ?: return
+        val request = requests.remove(name) ?: return
+        request.resolution?.cancel()
+        val player = request.player ?: return
         try {
             stopSubtitles(name)
         } finally {

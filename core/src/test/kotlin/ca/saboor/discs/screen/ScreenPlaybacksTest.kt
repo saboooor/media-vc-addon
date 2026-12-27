@@ -62,4 +62,16 @@ class ScreenPlaybacksTest {
         assertNull(playbacks["tv"])
         assertTrue(stopped.isEmpty())
     }
+
+    @Test fun `replacing or stopping a pending lookup cancels only its own work`() {
+        val first = Job()
+        playbacks.begin("tv", 0).resolution = first
+        val next = Job()
+        playbacks.begin("tv", 1000).resolution = next
+        assertTrue(first.isCancelled)
+        assertTrue(next.isActive)
+        playbacks.shutdown()
+        assertTrue(next.isCancelled)
+        assertTrue(stopped.isEmpty())
+    }
 }
