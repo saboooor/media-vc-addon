@@ -3,9 +3,9 @@
 <div>
     <a href="https://modrinth.com/mod/plasmo-voice">Plasmo Voice</a>
     <span> | </span>
-    <a href="https://modrinth.com/plugin/vc-addon-discs">Modrinth</a>
+    <a href="https://modrinth.com/plugin/vc-addon-discs">Upstream on Modrinth</a>
     <span> | </span>
-    <a href="https://github.com/plasmoapp/vc-addon-discs/">GitHub</a>
+    <a href="https://github.com/saboooor/media-vc-addon/">GitHub</a>
     <span> | </span>
     <a href="https://discord.com/invite/uueEqzwCJJ">Discord</a>
      <span> | </span>
@@ -14,19 +14,18 @@
 
 # vc-addon-discs
 
-Paper only [Plasmo Voice](https://github.com/plasmoapp/plasmo-voice) addon. Play audio from Youtube and other sources in Minecraft using music discs. Inspired by [SVC](https://github.com/henkelmax/simple-voice-chat)'s [AudioPlayer](https://github.com/henkelmax/audio-player) & [CustomDiscs](https://github.com/Navoei/CustomDiscs).
+This Paper fork plays custom music discs and goat horns through Plasmo Voice or Simple Voice Chat. It adds jukebox playlists, linked screens and an optional [Fabric screen companion](screen-companion/README.md) to the [original addon](https://github.com/plasmoapp/pv-addon-discs). The original project credits [AudioPlayer](https://github.com/henkelmax/audio-player) and [CustomDiscs](https://github.com/Navoei/CustomDiscs) as inspirations.
 
 The addon can stream audio from various sources instead of saving audio files on the server. It even supports Youtube and Twitch live streams. Thanks to the brilliant [LavaPlayer](https://github.com/lavalink-devs/lavaplayer) library.
 
 ## Installation
 
-1. Install [Plasmo Voice](https://modrinth.com/mod/plasmo-voice), [PacketEvents](https://modrinth.com/plugin/packetevents) and [vc-addon-lavaplayer-lib](https://modrinth.com/mod/vc-addon-lavaplayer-lib). You also need to install Plasmo Voice on your client.
-2. Download this plugin from Modrinth and drop it into the `~/plugins` folder.
-3. Restart the server
+1. Install [PacketEvents](https://modrinth.com/plugin/packetevents) and [vc-addon-lavaplayer-lib](https://modrinth.com/mod/vc-addon-lavaplayer-lib) in the server’s `plugins` directory. Choose a PacketEvents build that supports your Minecraft version.
+2. Install [Plasmo Voice](https://modrinth.com/mod/plasmo-voice), [Simple Voice Chat](https://modrinth.com/mod/simple-voice-chat), or both on the server. Each listener needs a matching client mod.
+3. Choose a successful [build on this fork’s main branch](https://github.com/saboooor/media-vc-addon/actions/workflows/build.yml?query=branch%3Amain). Download and extract the `vc-addon-discs-` artifact. Put the JAR in `plugins`, replacing any previous discs plugin, and restart the server.
+4. For full-color video, install the universal JAR from the `vcb-screen-companion-` artifact of the same run. Follow the [client setup instructions](screen-companion/README.md). Players without it still see map video.
 
-For Minecraft 26.3, use PacketEvents 2.14.0 or newer. PacketEvents is a separate server plugin; rebuilding this addon does not update it.
-
-On Minecraft 26.3, burned horns have their vanilla instrument component removed to avoid a custom-instrument encoding bug in PacketEvents 2.14.0. Custom audio and cooldowns still work, but the vanilla horn-use animation is unavailable. Erasing a horn restores its original instrument. Reburning an existing custom horn applies this workaround too.
+On Minecraft 26.3 and later, burned horns have their vanilla instrument component removed to avoid a custom-instrument encoding bug in PacketEvents 2.14.0. Custom audio and cooldowns still work, but the vanilla horn-use animation is unavailable. Erasing a horn restores its original instrument. Reburning an existing custom horn applies this workaround too.
 
 ## Commands
 
