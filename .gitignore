@@ -119,6 +119,7 @@ run*/
 build
 .gradle
 /*.jar
+.kotlin/
 
 # JVM heap dumps
 *.hprof

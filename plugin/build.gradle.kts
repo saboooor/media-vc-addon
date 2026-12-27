@@ -21,10 +21,12 @@ dependencies {
     shadow(project(":core")) { isTransitive = false }
     shadow(project(":nms:1.19.4", "shadow")) { isTransitive = false }
     shadow(project(":nms:1.20.6", "shadow")) { isTransitive = false }
+    shadow(project(":nms:1.21", "shadow")) { isTransitive = false }
     shadow(project(":nms:1.21.3", "shadow")) { isTransitive = false }
     shadow(project(":nms:1.21.5", "shadow")) { isTransitive = false }
     shadow(project(":nms:26.3", "shadow")) { isTransitive = false }
-    compileOnly(libs.paper.v11605)
+    shadow(project(":nms:26.4", "shadow")) { isTransitive = false }
+    compileOnly(libs.paper.v11904)
 
     shadow(platform(libs.koin.bom)) {
         exclude("org.jetbrains.kotlin")
@@ -59,6 +61,8 @@ tasks {
         archiveBaseName.set(rootProject.name)
         archiveClassifier.set("")
         archiveAppendix.set("")
+
+        manifest.attributes("paperweight-mappings-namespace" to "mojang")
 
         // Validate against compiler output, so an incomplete core jar cannot pass packaging.
         doLast {
@@ -105,13 +109,13 @@ tasks {
         javaLauncher = project.javaToolchains.launcherFor {
             languageVersion = JavaLanguageVersion.of(25)
         }
-        minecraftVersion("26.3")
+        minecraftVersion("26.4")
         systemProperty("plasmovoice.alpha.disableversioncheck", "true")
 
         downloadPlugins {
-            modrinth("plasmo-voice", "spigot-2.1.17")
-            modrinth("vc-addon-lavaplayer-lib", "1.2.3")
-            modrinth("packetevents", "2.14.0+spigot")
+            modrinth("plasmo-voice", "spigot-${libs.versions.pv.asProvider().get()}")
+            modrinth("vc-addon-lavaplayer-lib", libs.versions.pv.lavaplayer.get())
+            modrinth("packetevents", "${libs.versions.packet.events.get()}+spigot")
         }
     }
 

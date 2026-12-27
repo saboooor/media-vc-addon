@@ -18,6 +18,7 @@ import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.TextComponent
 import net.kyori.adventure.text.format.NamedTextColor
 import org.bukkit.Bukkit
+import org.bukkit.GameEvent
 import org.bukkit.GameMode
 import org.bukkit.Location
 import org.bukkit.Material
@@ -37,6 +38,7 @@ import org.bukkit.event.inventory.InventoryMoveItemEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.world.ChunkLoadEvent
 import org.bukkit.event.world.ChunkUnloadEvent
+import org.bukkit.event.world.GenericGameEvent
 import org.bukkit.inventory.meta.ItemMeta
 import org.bukkit.plugin.java.JavaPlugin
 import org.koin.core.component.inject
@@ -50,9 +52,11 @@ import su.plo.voice.api.server.player.VoicePlayer
 import su.plo.voice.discs.AddonConfig
 import su.plo.voice.discs.PlasmoAudioPlayerManager
 import su.plo.voice.discs.api.PlayTrackFromDiscEvent
+import su.plo.voice.discs.block.JukeboxHelper
 import su.plo.voice.discs.item.DiscHelper
 import su.plo.voice.discs.utils.DiscChunkUnloadCause
 import su.plo.voice.discs.utils.DiscEjectCause
+import su.plo.voice.discs.utils.DiscPlaylistStopCause
 import su.plo.voice.discs.utils.DiscPullCause
 import su.plo.voice.discs.utils.DiscReplaceCause
 import su.plo.voice.discs.utils.PluginKoinComponent
@@ -70,6 +74,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
     private val sourceLine: ServerSourceLine? by getterOrNull()
     private val svcPlugin: SvcDiscsPlugin? by getterOrNull()
     private val discHelper: DiscHelper by inject()
+    private val jukeboxHelper: JukeboxHelper by inject()
 
     var shouldLoop: (Block) -> Boolean = { false }
 
@@ -136,7 +141,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
         event.chunk.getTileEntities({ it.isJukebox() }, true)
             .forEach {
                 val jukebox = it as? Jukebox ?: return@forEach
-                if (!it.record.isCustomDisc(discHelper)) {
+                if (jukeboxHelper.isPlaylistMode(jukebox.block) || !it.record.isCustomDisc(discHelper)) {
                     pendingLoopResumes.remove(jukebox.block)
                     return@forEach
                 }
@@ -189,7 +194,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                 val controls = controlsByBlock[block]
                 val record = block.asJukebox()?.record
                 val identifier = record?.takeIf { it.isCustomDisc(discHelper) }?.customDiscIdentifier(discHelper)
-                if (identifier != null) {
+                if (identifier != null && !jukeboxHelper.isPlaylistMode(block)) {
                     pendingLoopResumes[block] = PendingLoopResume(
                         identifier = identifier,
                         itemMeta = record.itemMeta,
@@ -212,7 +217,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
 
         val jukebox = block.asJukebox() ?: return
 
-        if (jukebox.record.type != Material.AIR) return
+        if (jukebox.record.type != Material.AIR || jukeboxHelper.isPlaylistMode(block)) return
 
         val item = event.item?.takeIf { it.isCustomDisc(discHelper) } ?: return
 
@@ -278,7 +283,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             .takeIf { it.isJukebox() }
             ?.also { block ->
                 pendingLoopResumes.remove(block)
-                block.asJukebox()?.stopPlaying()
+                if (!jukeboxHelper.isPlaylistMode(block)) block.asJukebox()?.stopPlaying()
                 val sm = screenManager ?: return@also
                 sm.getScreenForJukebox(block)?.let { screen ->
                     sm.unlinkJukebox(screen.name)
@@ -316,6 +321,37 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                 }
                 jobByBlock.remove(block)?.cancel(DiscEjectCause())
             }
+    }
+
+    // GenericGameEvent is unavailable on older servers. Only register this listener on 26.4+.
+    inner class PlaylistEventListener : Listener {
+        @EventHandler(priority = EventPriority.MONITOR)
+        fun onPlaylistGameEvent(event: GenericGameEvent) {
+            if (event.isAsynchronous) return
+            val gameEvent = event.event
+            if (gameEvent != GameEvent.JUKEBOX_PLAY && gameEvent != GameEvent.JUKEBOX_STOP_PLAY) return
+
+            val block = event.location.block
+            if (!jukeboxHelper.isPlaylistMode(block)) return
+
+            if (gameEvent == GameEvent.JUKEBOX_PLAY) {
+                onPlaylistSongPlaying(block)
+            } else {
+                jobByBlock.remove(block)?.cancel(DiscPlaylistStopCause())
+            }
+        }
+
+        private fun onPlaylistSongPlaying(block: Block) {
+            if (jobByBlock.containsKey(block)) return
+
+            val record = (block.getState(false) as? Jukebox)?.record ?: return
+            val identifier = record.customDiscIdentifier(discHelper) ?: return
+
+            val distance = trackDistance(block).toDouble()
+            if (block.world.getNearbyPlayers(block.location, distance).isEmpty()) return
+
+            playChestTrack(identifier, block, record.itemMeta)
+        }
     }
 
     fun isPlaying(block: Block): Boolean =
@@ -449,28 +485,18 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
 
             controls.title = displayTitle
 
-            val distance: Short = when (config.distance.enableBeaconLikeDistance) {
-                true -> {
-                    val beaconLevel = suspendSyncAt(block.location, voiceServer, plugin) {
-                        getBeaconLevel(block)
-                    }
-                    config.distance.beaconLikeDistanceList[beaconLevel]
-                }
-
-                false -> config.distance.jukeboxDistance
-            }
-
             val mode = stereoMode(block)
-            val speakers = suspendSyncAt(block.location, voiceServer, plugin) {
+            val (distance, initialPosition, speakers) = suspendSyncAt(block.location, voiceServer, plugin) {
                 fun resolve(position: JukeboxBassLamps.Position?) = position?.loadedBlock()?.takeIf {
                     it.type == Material.NOTE_BLOCK && it.world == block.world &&
                         it.location.distanceSquared(block.location) <= 1024
                 }
-                if (mode == 3) {
+                val pair = if (mode == 3) {
                     resolve(channelNoteLink(block, true)) to resolve(channelNoteLink(block, false))
                 } else {
                     block to null
                 }
+                Triple(trackDistance(block), sourcePosition(block), pair)
             }
             if (mode == 3 && (speakers.first == null || speakers.second == null || speakers.first == speakers.second)) {
                 val message = "Link two distinct, available note blocks for left and right stereo playback"
@@ -482,15 +508,18 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             }
             val primarySpeaker = speakers.first ?: block
             val noteBlock = speakers.second
+            fun position(speaker: Block) = if (speaker == block) initialPosition
+                else Location(speaker.world, speaker.x + 0.5, speaker.y + 1.5, speaker.z + 0.5)
             fun pvAt(speaker: Block) = if (sourceLine != null && voiceServer != null) {
                 val world = voiceServer?.minecraftServer?.getWorld(speaker.world)
-                val pos = ServerPos3d(world, speaker.x + 0.5, speaker.y + 1.5, speaker.z + 0.5)
+                val pos = position(speaker).let { ServerPos3d(world, it.x, it.y, it.z) }
                 if (config.distance.visualizeDistance) voicePlayer?.visualizeDistance(pos.toPosition(), distance.toInt(), 0xf1c40f)
                 sourceLine?.createStaticSource(pos, if (noteBlock != null) false else !config.monoSources)?.apply { setName(trackName) }
             } else null
             fun svcAt(speaker: Block) = svcPlugin?.createLocationalChannel(
-                Location(speaker.world, speaker.x + 0.5, speaker.y + 1.5, speaker.z + 0.5), distance.toFloat()
+                position(speaker), distance.toFloat()
             )?.apply { setFilter { sp -> svcPlugin?.hasClient(sp.uuid) == true } }
+            var sourceY = initialPosition.y
             val pvSource = pvAt(primarySpeaker)
             val svcChannel = svcAt(primarySpeaker)
             val notePvSource = noteBlock?.let { pvAt(it) }
@@ -558,16 +587,27 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
 
                     // Check if jukebox still exists every 3 seconds
                     if (timeSinceExistenceCheck >= 3_000L) {
-                        val stillExists = suspendSyncAt(block.location, voiceServer, plugin) {
-                            block.type == Material.JUKEBOX &&
-                                (mode != 3 || primarySpeaker.type == Material.NOTE_BLOCK) &&
-                                (noteBlock == null || noteBlock.type == Material.NOTE_BLOCK)
+                        val position = suspendSyncAt(block.location, voiceServer, plugin) {
+                            when {
+                                block.type != Material.JUKEBOX -> null
+                                noteBlock == null -> sourcePosition(block)
+                                primarySpeaker.type != Material.NOTE_BLOCK || noteBlock.type != Material.NOTE_BLOCK -> null
+                                else -> initialPosition
+                            }
                         }
 
-                        if (!stillExists) {
-                            debugLogger.log("Jukebox at ${block.location} no longer exists, stopping playback")
+                        if (position == null) {
+                            debugLogger.log("Jukebox or speaker at ${block.location} no longer exists, stopping playback")
                             cancel(DiscEjectCause())
                             return@launch
+                        }
+
+                        if (position.y != sourceY) {
+                            pvSource?.let { it.position = ServerPos3d(it.position.world, position.x, position.y, position.z) }
+                            svcPlugin?.serverApi?.let { api ->
+                                svcChannel?.updateLocation(api.createPosition(position.x, position.y, position.z))
+                            }
+                            sourceY = position.y
                         }
 
                         prefetchAutoplay()
@@ -578,6 +618,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     if (!chestQueue && timeSinceRecordReset >= 30_000L) {
                         suspendSyncAt(block.location, voiceServer, plugin) {
                             val jukebox = block.asJukebox() ?: return@suspendSyncAt
+                            if (jukeboxHelper.isPlaylistMode(block)) return@suspendSyncAt
                             jukebox.setRecord(jukebox.record)
                             try {
                                 val startPlayingMethod = jukebox.javaClass.getMethod("startPlaying")
@@ -611,7 +652,13 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                         val jukebox = block.asJukebox() ?: return@suspendSyncAt
                         val currentJob = jobByBlock[block] ?: return@suspendSyncAt
                         if (currentJob != this@launch) return@suspendSyncAt
-                        jukebox.stopPlayingWithUpdate()
+                        // Updating a playlist jukebox can duplicate its active record.
+                        if (jukeboxHelper.isPlaylistMode(block)) {
+                            jobByBlock.remove(block)
+                            jukebox.stopPlaying()
+                        } else {
+                            jukebox.stopPlayingWithUpdate()
+                        }
                     }
 
                     suspendSyncAt(block.location, voiceServer, plugin) {
@@ -712,6 +759,18 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             it == "COPPER_GOLEM_STATUE" || it.endsWith("_COPPER_GOLEM_STATUE")
         }
 
+    private fun sourcePosition(block: Block): Location {
+        val topBlock = if (jukeboxHelper.isPlaylistMode(block)) block.getRelative(BlockFace.UP) else block
+        return Location(block.world, block.x + 0.5, topBlock.boundingBox.maxY + 0.5, block.z + 0.5)
+    }
+
+    private fun trackDistance(block: Block): Short =
+        if (config.distance.enableBeaconLikeDistance) {
+            config.distance.beaconLikeDistanceList[getBeaconLevel(block)]
+        } else {
+            config.distance.jukeboxDistance
+        }
+
     private fun getBeaconLevel(block: Block) =
         (1 until config.distance.beaconLikeDistanceList.size).takeWhile { level ->
             (-level..level).all { xOffset ->
@@ -747,13 +806,16 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             if (event.destination.type.name != "JUKEBOX") return
 
             val block = event.destination.location?.block ?: return
+            if (jukeboxHelper.isPlaylistMode(block)) return
 
             val item = event.item
             val identifier = item.customDiscIdentifier(discHelper) ?: return
 
             pendingLoopResumes.remove(block)
             jobByBlock.remove(block)?.cancel(DiscReplaceCause())
-            jobByBlock[block] = playTrack(identifier, block, item.itemMeta)
+            val job = playTrack(identifier, block, item.itemMeta)
+            jobByBlock[block] = job
+            job.invokeOnCompletion { jobByBlock.remove(block, job) }
         }
     }
 }

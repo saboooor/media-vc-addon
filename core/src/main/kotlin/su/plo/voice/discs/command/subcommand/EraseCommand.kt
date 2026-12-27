@@ -36,29 +36,21 @@ class EraseCommand : SubCommand() {
         }
         val voicePlayer = voiceServer?.let { player.asVoicePlayer(it) }
 
-        if (!player.hasPermission("pv.addon.discs.erase") && !player.hasPermission("vc.addon.discs.erase")) {
-            if (voicePlayer != null) {
-                voicePlayer.instance.sendTranslatable("pv.addon.discs.error.no_permission")
-            } else {
-                player.sendMessage(Component.text("No permission", NamedTextColor.RED))
-            }
+        if (!checkCanExecute(player)) {
+            voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.no_permission")
+                ?: player.sendMessage(Component.text("No permission", NamedTextColor.RED))
             return
         }
 
         val item = player.inventory.itemInMainHand
             .takeIf { (discHelper.isRecord(it) || (config.goatHorn.enabled && it.type.name == "GOAT_HORN")) && it.hasItemMeta() }
             ?: run {
-                if (voicePlayer != null) {
-                    voicePlayer.instance.sendTranslatable("pv.addon.discs.error.erase_wrong_item")
-                } else {
-                    player.sendMessage(Component.text("Can't erase this item", NamedTextColor.RED))
-                }
+                voicePlayer?.instance?.sendTranslatable("pv.addon.discs.error.erase_wrong_item")
+                    ?: player.sendMessage(Component.text("Can't erase this item", NamedTextColor.RED))
                 return
             }
 
-        if (voicePlayer != null) {
-            if (!PlayerEraseEvent(voicePlayer, item).callEvent()) return
-        }
+        if (voicePlayer != null && !PlayerEraseEvent(voicePlayer, item).callEvent()) return
 
         item.editMeta { meta ->
             meta.removeItemFlags(*ItemFlag.values())
@@ -102,11 +94,8 @@ class EraseCommand : SubCommand() {
             pdc.remove(AddonKeys.instrumentKey)
         }
 
-        if (voicePlayer != null) {
-            voicePlayer.instance.sendTranslatable("pv.addon.discs.success.erase")
-        } else {
-            player.sendMessage(Component.text("Custom audio erased", NamedTextColor.GREEN))
-        }
+        voicePlayer?.instance?.sendTranslatable("pv.addon.discs.success.erase")
+            ?: player.sendMessage(Component.text("Custom audio erased", NamedTextColor.GREEN))
     }
 
     override fun checkCanExecute(sender: CommandSender): Boolean =

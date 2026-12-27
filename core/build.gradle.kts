@@ -1,5 +1,5 @@
 dependencies {
-    compileOnly(libs.paper.v11605)
+    compileOnly(libs.paper.v11904)
     compileOnly(libs.log4j.core)
     compileOnly("com.google.code.gson:gson:2.10.1")
 

@@ -1,6 +1,7 @@
 package su.plo.voice.discs.mcver.nms
 
-import xyz.jpenilla.reflectionremapper.proxy.annotation.Proxies
+//? if <1.20.6 {
+/*import xyz.jpenilla.reflectionremapper.proxy.annotation.Proxies
 import xyz.jpenilla.reflectionremapper.proxy.annotation.Type
 
 @Proxies(
@@ -13,3 +14,4 @@ interface CompoundTagProxy {
         value: String
     )
 }
+*///?}

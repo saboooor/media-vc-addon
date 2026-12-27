@@ -7,7 +7,6 @@ import ca.saboor.discs.command.subcommand.HologramCommand
 import ca.saboor.discs.command.subcommand.JellyfinCommand
 import ca.saboor.discs.command.subcommand.OauthCommand
 import ca.saboor.discs.command.subcommand.PlaylistCommand
-import ca.saboor.discs.command.subcommand.ReloadCommand
 import ca.saboor.discs.command.subcommand.VisualizerCommand
 import ca.saboor.discs.event.JukeboxBassLamps
 import ca.saboor.discs.event.JukeboxProgressDisplay
@@ -46,14 +45,17 @@ import su.plo.voice.api.logging.DebugLogger
 import su.plo.voice.api.server.PlasmoVoiceServer
 import su.plo.voice.api.server.audio.line.ServerSourceLine
 import su.plo.voice.api.server.event.config.VoiceServerConfigReloadedEvent
+import su.plo.voice.discs.block.JukeboxHelper
 import su.plo.voice.discs.command.CommandHandler
 import su.plo.voice.discs.command.subcommand.BurnCommand
 import su.plo.voice.discs.command.subcommand.CancelCommand
 import su.plo.voice.discs.command.subcommand.EraseCommand
+import su.plo.voice.discs.command.subcommand.ReloadCommand
 import su.plo.voice.discs.command.subcommand.SearchCommand
 import su.plo.voice.discs.crafting.BurnableDiscCraft
 import su.plo.voice.discs.crafting.BurnableHornCraft
 import su.plo.voice.discs.event.ForbidGrindstoneListener
+import su.plo.voice.discs.event.GoatHornListener
 import su.plo.voice.discs.event.JukeboxEventListener
 import su.plo.voice.discs.item.DiscHelper
 import su.plo.voice.discs.item.GoatHornHelper
@@ -63,7 +65,6 @@ import su.plo.voice.discs.utils.LavaplayerDebugLogging
 import su.plo.voice.discs.utils.extend.debug
 import su.plo.voice.discs.utils.extend.getMinecraftVersionInt
 import su.plo.voice.discs.utils.extend.registerBukkit
-import su.plo.voice.discs.v1_19_4.GoatHornListener
 import su.plo.voice.proto.packets.tcp.clientbound.SourceLineRegisterPacket
 
 @Addon(
@@ -158,6 +159,8 @@ class DiscsPlugin : JavaPlugin(), Listener {
             su.plo.voice.discs.v1_21_5.DiscHelperImpl()
         } else if (mcVersion >= 12103) {
             su.plo.voice.discs.v1_21_3.DiscHelperImpl()
+        } else if (mcVersion >= 12100) {
+            su.plo.voice.discs.v1_21.DiscHelperImpl()
         } else {
             su.plo.voice.discs.v1_19_4.DiscHelperImpl()
         } as DiscHelper
@@ -172,6 +175,8 @@ class DiscsPlugin : JavaPlugin(), Listener {
             su.plo.voice.discs.v1_21_5.GoatHornHelperImpl()
         } else if (mcVersion >= 12103) {
             su.plo.voice.discs.v1_21_3.GoatHornHelperImpl()
+        } else if (mcVersion >= 12100) {
+            su.plo.voice.discs.v1_21.GoatHornHelperImpl()
         } else if (mcVersion >= 12006) {
             su.plo.voice.discs.v1_20_6.GoatHornHelperImpl()
         } else if (mcVersion >= 11902) {
@@ -179,6 +184,14 @@ class DiscsPlugin : JavaPlugin(), Listener {
         } else {
             throw IllegalArgumentException("Goat horns in $mcVersion is not supported!")
         } as GoatHornHelper
+    }
+
+    private val jukeboxHelper: JukeboxHelper by lazy {
+        if (Bukkit.getServer().getMinecraftVersionInt() >= 260400) {
+            su.plo.voice.discs.v26_4.JukeboxHelperImpl()
+        } else {
+            su.plo.voice.discs.v1_19_4.JukeboxHelperImpl()
+        }
     }
 
     private val goatHornManager by lazy {
@@ -221,6 +234,7 @@ class DiscsPlugin : JavaPlugin(), Listener {
             single<JavaPlugin> { this@DiscsPlugin }
             factory<DebugLogger> { debugLogger }
             single<DiscHelper> { discHelper }
+            single<JukeboxHelper> { jukeboxHelper }
             svcPlugin?.let { svc -> single<SvcDiscsPlugin> { svc } }
         }
 
@@ -286,6 +300,9 @@ class DiscsPlugin : JavaPlugin(), Listener {
         server.pluginManager.registerEvents(controlCommand, this)
         server.pluginManager.registerEvents(playlistCommand, this)
         server.pluginManager.registerEvents(jukeboxEventListener, this)
+        if (jukeboxHelper.supportsPlaylists) {
+            server.pluginManager.registerEvents(jukeboxEventListener.PlaylistEventListener(), this)
+        }
         jukeboxSettings = JukeboxSettingsListener(jukeboxEventListener, playlistCommand, visualizerInstance,
             progressDisplayInstance, bassLampsInstance, screenManagerInstance).also {
             server.pluginManager.registerEvents(it, this)
