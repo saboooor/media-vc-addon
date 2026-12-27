@@ -35,8 +35,6 @@ import org.bukkit.event.EventPriority
 import org.bukkit.event.Listener
 import org.bukkit.event.block.Action
 import org.bukkit.event.block.BlockBreakEvent
-import org.bukkit.event.block.BlockExplodeEvent
-import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.inventory.InventoryMoveItemEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.world.ChunkLoadEvent
@@ -108,7 +106,22 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
         savedFilters[block] = config
         controlsByBlock[block]?.applyFilterConfig(config)
     }
-    fun clearVolume(block: Block) { pendingLoopResumes.remove(block); savedVolumes.remove(block); savedFilters.remove(block); stereoModes.remove(block); noteLinks.remove(block); leftNoteLinks.remove(block); rightNoteLinks.remove(block) }
+    fun hasSettings(block: Block) = savedVolumes.containsKey(block) || savedFilters.containsKey(block) ||
+        stereoModes.containsKey(block) || noteLinks.containsKey(block) || leftNoteLinks.containsKey(block) ||
+        rightNoteLinks.containsKey(block) || controlsByBlock.containsKey(block)
+    fun unloadSettings(block: Block) {
+        savedVolumes.remove(block)
+        savedFilters.remove(block)
+        stereoModes.remove(block)
+        noteLinks.remove(block)
+        leftNoteLinks.remove(block)
+        rightNoteLinks.remove(block)
+    }
+    fun clearSettings(block: Block) {
+        pendingLoopResumes.remove(block)
+        unloadSettings(block)
+    }
+    fun clearVolume(block: Block) = clearSettings(block)
     val controlsByBlock: MutableMap<Block, PlaybackControls> = ConcurrentHashMap()
 
     data class PendingLoopResume(
@@ -292,32 +305,6 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
             }
             ?.let { jobByBlock.remove(it) }
             ?.cancel(DiscEjectCause())
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onJukeboxExplode(event: EntityExplodeEvent) {
-        // Wind explosions trigger blocks without destroying them.
-        if (event.entityType.name in setOf("WIND_CHARGE", "BREEZE_WIND_CHARGE")) return
-        val sm = screenManager
-        event.blockList()
-            .filter { it.isJukebox() }
-            .forEach { block ->
-                pendingLoopResumes.remove(block)
-                sm?.detachJukebox(block)
-                jobByBlock.remove(block)?.cancel(DiscEjectCause())
-            }
-    }
-
-    @EventHandler
-    fun onBlockExplode(event: BlockExplodeEvent) {
-        val sm = screenManager
-        event.blockList()
-            .filter { it.isJukebox() }
-            .forEach { block ->
-                pendingLoopResumes.remove(block)
-                sm?.detachJukebox(block)
-                jobByBlock.remove(block)?.cancel(DiscEjectCause())
-            }
     }
 
     // GenericGameEvent is unavailable on older servers. Only register this listener on 26.4+.

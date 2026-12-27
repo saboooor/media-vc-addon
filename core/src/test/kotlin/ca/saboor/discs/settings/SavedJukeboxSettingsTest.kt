@@ -11,6 +11,18 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class SavedJukeboxSettingsTest {
+    @Test fun `legacy settings default to stationary lights and reject invalid animation speeds`() {
+        assertEquals(LightMotion.DEFAULT, SavedJukeboxSettings.decode("{}")!!.lightMotion)
+        for (bad in listOf(0.0, -1.0, 4.1, Double.NaN, Double.POSITIVE_INFINITY)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SavedJukeboxSettings(lightMotion = LightMotion(chaseSpeed = bad)).encode()
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                SavedJukeboxSettings(lightMotion = LightMotion(rippleSpeed = bad)).encode()
+            }
+        }
+    }
+
     @Test fun `theatre links survive saving and legacy links remain beat reactive`() {
         val lamp = JukeboxBassLamps.Position("00000000-0000-0000-0000-000000000001", 100, 64, 100)
         val settings = SavedJukeboxSettings(lamps = listOf(lamp), theatreLamps = listOf(lamp))

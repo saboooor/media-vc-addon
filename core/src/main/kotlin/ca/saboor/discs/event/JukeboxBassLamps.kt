@@ -36,7 +36,6 @@ import org.bukkit.entity.EntityType
 import org.bukkit.entity.Player
 import org.bukkit.event.*
 import org.bukkit.event.block.*
-import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.entity.PlayerDeathEvent
 import org.bukkit.event.player.PlayerInteractAtEntityEvent
 import org.bukkit.event.player.PlayerInteractEntityEvent
@@ -1023,13 +1022,6 @@ class JukeboxBassLamps(private val jukeboxes: JukeboxEventListener) : Listener, 
     fun onPistonExtend(event: BlockPistonExtendEvent) { unlinkBroken(event.blocks) }
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onPistonRetract(event: BlockPistonRetractEvent) { unlinkBroken(event.blocks) }
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onExplode(event: EntityExplodeEvent) {
-        if (event.entityType.name != "WIND_CHARGE" && event.entityType.name != "BREEZE_WIND_CHARGE")
-            unlinkBroken(event.blockList())
-    }
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    fun onBlockExplode(event: BlockExplodeEvent) { unlinkBroken(event.blockList()) }
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     fun onUnload(event: ChunkUnloadEvent) {
         val affected = linkedIndex().chunks[ChunkKey(event.world.uid.toString(), event.chunk.x, event.chunk.z)].orEmpty()

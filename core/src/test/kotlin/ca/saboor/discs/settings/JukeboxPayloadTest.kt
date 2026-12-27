@@ -17,6 +17,7 @@ class JukeboxPayloadTest {
     private val payload = JukeboxPayload(key)
     private var type: Any? = null
     private var value: Any? = null
+    private var writes = 0
 
     // Enforce the same string limit as NBT, including modified UTF-8 for non-ASCII text.
     private val data = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(PersistentDataContainer::class.java)) { _, method, args ->
@@ -25,6 +26,7 @@ class JukeboxPayloadTest {
             "has" -> type === args[1]
             "get" -> { check(type == null || type === args[1]); value }
             "set" -> {
+                writes++
                 type = args[1]
                 value = args[2]
                 if (type === PersistentDataType.STRING)
@@ -37,11 +39,21 @@ class JukeboxPayloadTest {
 
     @Test fun `full theatre rig survives storage on a jukebox or its drop`() {
         val lamps = List(1024) { JukeboxBassLamps.Position("00000000-0000-0000-0000-000000000001", it, 64, 0) }
-        val settings = SavedJukeboxSettings(lamps = lamps, theatreLamps = lamps, volume = 75)
-        payload.write(data, settings.encode())
+        val settings = SavedJukeboxSettings(lamps = lamps, theatreLamps = lamps, volume = 75, screenName = "Screen",
+            lampBands = List(lamps.size) { ca.saboor.discs.visualizer.LightBand.BASS },
+            lightMotion = LightMotion(true, true, 0.5, 2.0))
+        settings.writeTo(data)
         assertTrue(payload.contains(data))
         assertSame(PersistentDataType.BYTE_ARRAY, type)
-        assertEquals(settings, SavedJukeboxSettings.decode(payload.read(data)!!))
+        assertEquals(settings, SavedJukeboxSettings.readFrom(data))
+
+        val placed = settings.forBlock()
+        assertEquals(SavedJukeboxSettings(volume = 75, lightMotion = settings.lightMotion), placed)
+        placed.writeTo(data)
+        placed.writeTo(data)
+        assertEquals(2, writes)
+        assertSame(PersistentDataType.STRING, type)
+        assertEquals(placed, SavedJukeboxSettings.readFrom(data))
     }
 
     @Test fun `handheld queue preserves item metadata and selection when it outgrows one NBT string`() {

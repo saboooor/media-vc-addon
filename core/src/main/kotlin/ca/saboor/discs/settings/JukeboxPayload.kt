@@ -16,8 +16,10 @@ internal class JukeboxPayload(private val key: NamespacedKey) {
     }
 
     fun write(data: PersistentDataContainer, text: String) {
-        if (fitsString(text)) data.set(key, PersistentDataType.STRING, text)
-        else data.set(key, PersistentDataType.BYTE_ARRAY, text.encodeToByteArray())
+        if (fitsString(text)) {
+            if (!data.has(key, PersistentDataType.STRING) || data.get(key, PersistentDataType.STRING) != text)
+                data.set(key, PersistentDataType.STRING, text)
+        } else data.set(key, PersistentDataType.BYTE_ARRAY, text.encodeToByteArray())
     }
 
     private fun fitsString(text: String): Boolean {
