@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import com.sun.net.httpserver.Headers
 import com.sun.net.httpserver.HttpServer
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
@@ -161,6 +162,49 @@ class VideoSeekProxyTest {
                 request.disconnect()
             }
         } finally { source.stop(0) }
+    }
+
+    @Test fun `playlist requests keep media session headers on the original server`() {
+        val origin = HttpServer.create(InetSocketAddress("localhost", 0), 0)
+        val cdn = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val requests = CopyOnWriteArrayList<Headers>()
+        val playlist = "#EXTM3U\nlocal.ts\nhttp://127.0.0.1:${cdn.address.port}/remote.ts\n"
+        origin.createContext("/index.m3u8") { exchange ->
+            exchange.sendResponseHeaders(200, playlist.length.toLong())
+            exchange.responseBody.use { it.write(playlist.toByteArray()) }
+        }
+        for (server in listOf(origin, cdn)) {
+            server.createContext("/") { exchange ->
+                requests.add(exchange.requestHeaders)
+                exchange.sendResponseHeaders(200, 1)
+                exchange.responseBody.use { it.write(1) }
+            }
+            server.start()
+        }
+        try {
+            VideoSeekProxy("http://localhost:${origin.address.port}/index.m3u8", "screen", "test-session",
+                mapOf("Cookie" to "local", "X-Media-Session" to "local")).use { proxy ->
+                val segments = URI(proxy.url).toURL().readText().lines().filter { it.startsWith("http") }
+                assertEquals(2, segments.size)
+                for (segment in segments) {
+                    val request = URI(segment).toURL().openConnection()
+                    request.setRequestProperty("Range", "bytes=0-0")
+                    assertEquals(1, request.getInputStream().use { it.read() })
+                }
+            }
+            val (local, remote) = requests
+            assertEquals("test-session", local.getFirst("Authorization"))
+            assertEquals("local", local.getFirst("Cookie"))
+            assertEquals("local", local.getFirst("X-Media-Session"))
+            assertNull(remote.getFirst("Authorization"))
+            assertNull(remote.getFirst("Cookie"))
+            assertNull(remote.getFirst("X-Media-Session"))
+            assertEquals("screen", remote.getFirst("User-Agent"))
+            assertEquals("bytes=0-0", remote.getFirst("Range"))
+        } finally {
+            origin.stop(0)
+            cdn.stop(0)
+        }
     }
 
     @Test fun `proxy uses loopback and rejects unrelated paths`() {

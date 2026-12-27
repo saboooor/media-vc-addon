@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.URI
+import java.net.URL
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.UUID
@@ -14,8 +15,14 @@ import java.util.concurrent.Executors
 /** A per-playback loopback bridge: Java handles TLS, while FFmpeg retains HTTP range seeking. */
 internal class VideoSeekProxy(private val source: String, private val userAgent: String,
     private val authorization: String? = null,
-    private val sourceHeaders: Map<String, String> = emptyMap()
+    sourceHeaders: Map<String, String> = emptyMap()
 ) : AutoCloseable {
+    private val sourceUri = URI(source)
+    private val origin = sourceUri.toURL()
+    private val mediaHeaders = sourceHeaders.filterKeys { it.lowercase() !in proxyHeaders }
+    private val authenticated = authorization != null || mediaHeaders.keys.any {
+        it.equals("Cookie", true) || it.equals("Authorization", true)
+    }
     private val connections = ConcurrentHashMap.newKeySet<HttpURLConnection>()
     private val executor = Executors.newCachedThreadPool { task -> Thread(task, "disc-video-seek").apply { isDaemon = true } }
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
@@ -49,8 +56,17 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
             exchange.close()
             return
         }
-        proxyUri(exchange, URI(source))
+        proxyUri(exchange, sourceUri)
     }
+
+    // Compare the actual destination after playlist resolution and on each redirect.
+    // URL.equals/sameFile can resolve hostnames and conflate distinct virtual hosts.
+    private fun isMediaOrigin(url: URL): Boolean =
+        url.protocol.equals(origin.protocol, ignoreCase = true) &&
+            url.host.equals(origin.host, ignoreCase = true) &&
+            url.effectivePort() == origin.effectivePort()
+
+    private fun URL.effectivePort() = if (port == -1) defaultPort else port
 
     private fun proxyUri(exchange: HttpExchange, initialUri: URI) {
         var connection: HttpURLConnection? = null
@@ -65,15 +81,17 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
                 upstream.readTimeout = if (authorization != null) 60_000 else 20_000
                 upstream.requestMethod = exchange.requestMethod
                 upstream.setRequestProperty("User-Agent", userAgent)
-                sourceHeaders.filterKeys { it.lowercase() !in setOf("host", "connection", "content-length", "range", "if-range") }
-                    .forEach { (name, value) -> upstream.setRequestProperty(name, value) }
-                authorization?.let { upstream.setRequestProperty("Authorization", it) }
+                val atOrigin = isMediaOrigin(upstream.url)
+                if (atOrigin) {
+                    mediaHeaders.forEach { (name, value) -> upstream.setRequestProperty(name, value) }
+                    authorization?.let { upstream.setRequestProperty("Authorization", it) }
+                }
                 exchange.requestHeaders.getFirst("Range")?.let { upstream.setRequestProperty("Range", it) }
                 exchange.requestHeaders.getFirst("If-Range")?.let { upstream.setRequestProperty("If-Range", it) }
                 val status = upstream.responseCode
                 if (status in listOf(301, 302, 303, 307, 308)) {
                     // Authenticated Jellyfin streams must never forward credentials to redirects.
-                    if (authorization != null || sourceHeaders.keys.any { it.equals("Cookie", true) || it.equals("Authorization", true) }) {
+                    if (atOrigin && authenticated) {
                         logger.warn("Video upstream returned redirect $status for ${VideoPlayer.describeSource(source)}; use the final media server URL (credentials were not forwarded)")
                         exchange.sendResponseHeaders(502, -1)
                         return
@@ -158,6 +176,7 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
     }
 
     companion object {
+        private val proxyHeaders = setOf("host", "connection", "content-length", "range", "if-range")
         private val logger = org.slf4j.LoggerFactory.getLogger("VideoSeekProxy")
     }
 
