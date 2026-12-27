@@ -20,18 +20,38 @@ class LightBlockTest {
         else -> null
     } } as BlockData
 
-    private class Fixture(var data: BlockData) {
+    private class Fixture(var data: BlockData, val state: org.bukkit.block.TileState? = null) {
         var writes = 0
         val block = Proxy.newProxyInstance(Block::class.java.classLoader, arrayOf(Block::class.java)) { self, method, args ->
             when (method.name) {
                 "hashCode" -> System.identityHashCode(self)
                 "equals" -> self === args!![0]
+                "getState" -> state
                 "getType" -> data.material
                 "getBlockData" -> data
                 "setBlockData" -> { data = args!![0] as BlockData; writes++; null }
                 else -> null
             }
         } as Block
+    }
+
+    @Test fun `a banner cycling back to its original color restores its pattern once`() {
+        var restored = 0
+        val state = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(org.bukkit.block.TileState::class.java)) { _, method, _ ->
+            check(method.name == "update")
+            restored++
+            true
+        } as org.bukkit.block.TileState
+        val original = data(Material.RED_BANNER)
+        val fixture = Fixture(original, state)
+        LightBlock.update(fixture.block, original, true, colorStep = 1, colorResolver = ::data)
+        assertEquals(Material.ORANGE_BANNER, fixture.data.material)
+        assertEquals(0, restored)
+        LightBlock.update(fixture.block, original, true, colorStep = 0, colorResolver = ::data)
+        assertEquals(Material.RED_BANNER, fixture.data.material)
+        assertEquals(1, restored)
+        LightBlock.restore(fixture.block, original)
+        assertEquals(1, restored)
     }
 
     @Test fun `a darkened glowstone restores its original data on release`() {

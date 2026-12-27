@@ -3,6 +3,9 @@ package ca.saboor.discs.event
 import ca.saboor.discs.utils.PlayerAudience
 import ca.saboor.discs.visualizer.LightBlockFrame
 import ca.saboor.discs.visualizer.LightSectionDelivery
+import ca.saboor.discs.visualizer.DeferredLighting
+import ca.saboor.discs.visualizer.LightChunk
+import ca.saboor.discs.visualizer.LightWindow
 import com.github.retrooper.packetevents.util.Vector3i
 import ca.saboor.discs.settings.LightEffectPreferences
 import java.io.File
@@ -31,7 +34,23 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
     private val preferences = LightEffectPreferences(File(plugin.dataFolder, "light_effect_preferences.json")) {
         plugin.slF4JLogger.error("Could not load or save player light-effects preferences", it)
     }
-    private data class Viewer(val world: String, val minSection: Int, val enabled: Boolean)
+    private class Viewer(val player: Player, val world: String, val minSection: Int, val enabled: Boolean) {
+        val deferred = ConcurrentHashMap<LightChunk, DeferredLighting>()
+    }
+    private val effects = LightWindow()
+    internal fun animating(world: String, x: Int, z: Int) = effects.mark(world, x, z)
+
+    private fun restoreLighting(viewer: Viewer, all: Boolean = false) {
+        for (key in viewer.deferred.keys) {
+            if (!all && effects.active(key)) continue
+            viewer.deferred.computeIfPresent(key) { _, pending ->
+                if (viewers[viewer.player.uniqueId] === viewer)
+                    PacketEvents.getAPI().playerManager.sendPacketSilently(viewer.player,
+                        WrapperPlayServerUpdateLight(key.x, key.z, pending.snapshot()))
+                null
+            }
+        }
+    }
     private val viewers = ConcurrentHashMap<UUID, Viewer>()
     private val warned = ConcurrentHashMap.newKeySet<UUID>()
     @Volatile private var masks = LightEffectMaskSnapshot(emptyList())
@@ -41,7 +60,9 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
         preferences.migrate(player.uniqueId,
             player.persistentDataContainer.get(legacyKey, PersistentDataType.BYTE)?.toInt()?.let { it == 1 })
         val minY = runCatching { player.world.javaClass.getMethod("getMinHeight").invoke(player.world) as Int }.getOrDefault(0)
-        viewers[player.uniqueId] = Viewer(player.world.uid.toString(), minY shr 4,
+        val world = player.world.uid.toString()
+        viewers[player.uniqueId]?.takeIf { it.world == world }?.let { restoreLighting(it, all = true) }
+        viewers[player.uniqueId] = Viewer(player, world, minY shr 4,
             preferences.choice(player.uniqueId) == true)
     }
     fun start() {
@@ -49,15 +70,21 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
         plugin.server.onlinePlayers.forEach(::update)
         PacketEvents.getAPI().eventManager.registerListener(this)
     }
-    fun shutdown() { PacketEvents.getAPI().eventManager.unregisterListener(this); org.bukkit.event.HandlerList.unregisterAll(this); viewers.clear(); warned.clear() }
+    fun shutdown() {
+        PacketEvents.getAPI().eventManager.unregisterListener(this)
+        org.bukkit.event.HandlerList.unregisterAll(this)
+        viewers.values.forEach { restoreLighting(it, all = true) }
+        viewers.clear()
+        warned.clear()
+        deliveries.clear()
+    }
     fun setLinks(links: Collection<JukeboxBassLamps.Link>) {
         masks = LightEffectMaskSnapshot(links)
         frame = LightBlockFrame(frame.blocks.filterKeys { it in masks.blocks })
     }
 
-    internal fun release(link: JukeboxBassLamps.Link) {
-        val positions = setOf(link.lamp, link.lamp.copy(y = link.lamp.y + 1))
-        frame = LightBlockFrame(frame.blocks.filterKeys { it !in positions })
+    internal fun release(links: Collection<JukeboxBassLamps.Link>) {
+        frame = frame.without(links)
     }
 
     private val reportedFrameFailure = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -67,6 +94,9 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
         val previous = frame
         val completed = if (previous.blocks == blocks) previous else LightBlockFrame(blocks.filterKeys { it in masks.blocks })
         frame = completed
+        if (!effects.empty() && effects.expire(System.nanoTime())) {
+            viewers.values.forEach { if (it.deferred.isNotEmpty()) restoreLighting(it) }
+        }
         deliveries.keys.retainAll(completed.sections.keys)
         if (completed.sections.isEmpty()) return
         val manager = PacketEvents.getAPI().playerManager
@@ -105,7 +135,7 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
     @EventHandler fun onJoin(event: PlayerJoinEvent) { update(event.player) }
     @EventHandler fun onWorld(event: PlayerChangedWorldEvent) { update(event.player) }
     @EventHandler fun onRespawn(event: PlayerRespawnEvent) {
-        viewers.computeIfPresent(event.player.uniqueId) { _, viewer -> viewer.copy() }
+        viewers.computeIfPresent(event.player.uniqueId) { _, viewer -> Viewer(event.player, viewer.world, viewer.minSection, viewer.enabled) }
     }
     @EventHandler fun onQuit(event: PlayerQuitEvent) { viewers.remove(event.player.uniqueId); warned.remove(event.player.uniqueId) }
     @EventHandler(ignoreCancelled = true) fun onCommand(event: PlayerCommandPreprocessEvent) {
@@ -123,8 +153,9 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
         val viewerId = event.user?.uuid ?: return
         val viewer = viewers[viewerId] ?: return
         val snapshot = masks
-        val visibleBlocks = if (viewer.enabled) frame.blocks else snapshot.blocks
-        if (visibleBlocks.isEmpty()) return
+        if (snapshot.blocks.isEmpty() && effects.empty() && viewer.deferred.isEmpty()) return
+        val current = frame
+        val visibleBlocks = if (viewer.enabled) current.blocks else snapshot.blocks
         fun state(x: Int, y: Int, z: Int): WrappedBlockState? = visibleBlocks[JukeboxBassLamps.Position(viewer.world, x, y, z)]?.let { WrappedBlockState.getByString(it) }
         when (event.packetType) {
             PacketType.Play.Server.BLOCK_CHANGE -> {
@@ -139,17 +170,36 @@ class PlayerLightEffects(private val plugin: JavaPlugin, private val refresh: (P
             PacketType.Play.Server.CHUNK_DATA -> {
                 val packet = WrapperPlayServerChunkData(event)
                 val column = packet.column
+                viewer.deferred.remove(LightChunk(viewer.world, column.x, column.z))
                 snapshot.forEachVisibleBlock(viewer.world, column.x, column.z, visibleBlocks) { pos, data ->
                     val section = column.chunks.getOrNull((pos.y shr 4) - viewer.minSection) ?: return@forEachVisibleBlock
                     section.set(pos.x and 15, pos.y and 15, pos.z and 15, WrappedBlockState.getByString(data))
                     event.markForReEncode(true)
                 }
             }
+            PacketType.Play.Server.UNLOAD_CHUNK -> {
+                if (viewer.deferred.isEmpty()) return
+                val packet = WrapperPlayServerUnloadChunk(event)
+                viewer.deferred.remove(LightChunk(viewer.world, packet.chunkX, packet.chunkZ))
+            }
             PacketType.Play.Server.UPDATE_LIGHT -> {
-                if (viewer.enabled) return
+                if (viewer.enabled || (effects.empty() && viewer.deferred.isEmpty())) return
                 val packet = WrapperPlayServerUpdateLight(event)
-                // Light spills across chunk boundaries. Freeze nearby lighting as well as the lamp chunk.
-                if (snapshot.freezesLighting(viewer.world, packet.x, packet.z)) event.isCancelled = true
+                val key = LightChunk(viewer.world, packet.x, packet.z)
+                if (!effects.active(key) && !viewer.deferred.containsKey(key)) return
+                viewer.deferred.compute(key) { _, old ->
+                    if (effects.active(key)) {
+                        event.isCancelled = true
+                        (old ?: DeferredLighting()).apply { merge(packet.lightData) }
+                    } else {
+                        old?.let {
+                            it.merge(packet.lightData)
+                            packet.lightData = it.snapshot()
+                            event.markForReEncode(true)
+                        }
+                        null
+                    }
+                }
             }
             else -> Unit
         }
@@ -166,9 +216,6 @@ internal class LightEffectMaskSnapshot(links: Collection<JukeboxBassLamps.Link>)
         }
     }
     private val chunks = blocks.entries.groupBy { Chunk(it.key.world, it.key.x shr 4, it.key.z shr 4) }
-    private val frozenChunks = buildSet {
-        for (chunk in chunks.keys) for (dx in -1..1) for (dz in -1..1) add(chunk.copy(x = chunk.x + dx, z = chunk.z + dz))
-    }
     fun chunk(world: String, x: Int, z: Int) = chunks[Chunk(world, x, z)].orEmpty()
     // Published frames are a subset of the linked lights. Reuse the mask's chunk index
     // for both visibility modes without rebuilding an index on every animation tick.
@@ -181,6 +228,4 @@ internal class LightEffectMaskSnapshot(links: Collection<JukeboxBassLamps.Link>)
             apply(position, state)
         }
     }
-
-    fun freezesLighting(world: String, x: Int, z: Int) = Chunk(world, x, z) in frozenChunks
 }

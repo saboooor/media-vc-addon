@@ -317,11 +317,8 @@ class ControlCommand(
                 "Auto ($bpmText)"
             } else "$falloff%"
             body += Component.text("Light falloff: $falloffSummary", NamedTextColor.GOLD)
-            val waveMode = lamps.isWaveMode(block)
-            val chaseMode = lamps.isChaseMode(block)
-            val waveSpeed = lamps.waveSpeed(block)
-            val chaseSpeed = lamps.chaseSpeed(block)
-            bodyLampButtons(buttons, prefix, count, lamps.isHighlighting(block), waveMode, chaseMode, lamps.lightEffectsEnabled(player), waveSpeed, chaseSpeed)
+            val motion = lamps.motion(block)
+            bodyLampButtons(buttons, prefix, count, lamps.isHighlighting(block), motion.ripple, motion.chase, lamps.lightEffectsEnabled(player), motion.rippleSpeed, motion.chaseSpeed)
             buttons += "Back to playback" to (prefix + "refresh")
         }
         if (lampFalloffMenu) {
@@ -638,9 +635,6 @@ class ControlCommand(
             }
             "lamp_theatre", "lamp_link", "lamp_link_bass", "lamp_link_mid", "lamp_link_highs",
             "lamp_link_deep_bass", "lamp_link_low_mids", "lamp_link_vocals", "lamp_link_sparkle", "lamp_link_full", "lamp_unlink" -> {
-                if (arguments[2] == "lamp_unlink") {
-                    bassLamps?.showHighlights(session.block)
-                }
                 bassLamps?.beginLink(player, session.block, unlink = arguments[2] == "lamp_unlink",
                     theatre = arguments[2] == "lamp_theatre",
                     band = LightBand.entries.firstOrNull { arguments[2] == "lamp_link_${it.name.lowercase()}" } ?: LightBand.BASS)
