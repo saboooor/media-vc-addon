@@ -1,8 +1,9 @@
 package ca.saboor.discs.event
 
+import ca.saboor.discs.command.subcommand.PlaylistCommand.QueueView
 import ca.saboor.discs.utils.playlistContainer
 import ca.saboor.discs.PlaybackDialogView
-import ca.saboor.discs.utils.extend.suspendSyncAt
+import ca.saboor.discs.utils.extend.updateByChunk
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
@@ -44,19 +45,36 @@ class JukeboxProgressDisplay(private val jukeboxes: JukeboxEventListener) : List
     private val plugin: JavaPlugin by inject()
     private val scope: CoroutineScope by inject()
     private val voiceServer: PlasmoVoiceServer? by getterOrNull()
-    var queueView: (Block) -> ca.saboor.discs.command.subcommand.PlaylistCommand.QueueView? = { null }
+    var queueView: (Block) -> QueueView? = { null }
     private val queueDisplays = ConcurrentHashMap<Block, Entity>()
-    private val queueTexts = ConcurrentHashMap<Block, Component>()
+    private data class QueueText(val queue: QueueView?)
+    private val queueTexts = ConcurrentHashMap<Block, QueueText>()
     private val visibility = ConcurrentHashMap<String, HologramVisibility>()
     private val visibilityFile get() = File(plugin.dataFolder, "hologram_visibility.json")
     fun visibility(block: Block) = visibility[blockKey(block)] ?: HologramVisibility()
-    fun setVisibility(block: Block, value: HologramVisibility) {
-        visibility[blockKey(block)] = value
-        saveVisibility()
+    fun hasSettings(block: Block) = visibility.containsKey(blockKey(block)) ||
+        offsets.containsKey(offsetKey(block, false)) || offsets.containsKey(offsetKey(block, true))
+
+    fun clearVisibility(block: Block) = setVisibility(block, HologramVisibility())
+    fun setVisibility(block: Block, value: HologramVisibility) = setVisibility(block, value, persist = true)
+
+    internal fun setVisibility(block: Block, value: HologramVisibility, persist: Boolean) {
+        val key = blockKey(block)
+        val changed = if (value == HologramVisibility()) visibility.remove(key) != null
+            else visibility.put(key, value) != value
+        if (persist && changed) saveVisibility()
     }
-    fun clearVisibility(block: Block) {
-        visibility.remove(blockKey(block))
-        saveVisibility()
+    fun clearSettings(block: Block) {
+        val mainOffset = offsets.remove(offsetKey(block, false))
+        val queueOffset = offsets.remove(offsetKey(block, true))
+        if (mainOffset != null || queueOffset != null) saveOffsets()
+        if (visibility.remove(blockKey(block)) != null) saveVisibility()
+        editing.remove(block)
+        queueEditing.remove(block)
+        displays.remove(block)?.remove()
+        queueDisplays.remove(block)?.remove()
+        textStates.remove(block)
+        queueTexts.remove(block)
     }
     private fun saveVisibility() {
         val snapshot = visibility.toMap()
@@ -84,94 +102,91 @@ class JukeboxProgressDisplay(private val jukeboxes: JukeboxEventListener) : List
         if (displayType == null) return
         updater = scope.launch {
             while (isActive) {
+                val started = System.nanoTime()
                 val blocks = HashSet(displays.keys)
                 blocks.addAll(queueDisplays.keys)
                 blocks.addAll(jukeboxes.controlsByBlock.keys)
                 blocks.addAll(editing)
                 blocks.addAll(queueEditing)
-                for (block in blocks) {
-                    suspendSyncAt(block.location, voiceServer, plugin) {
-                        if (!block.world.isChunkLoaded(block.x shr 4, block.z shr 4)) {
-                            displays.remove(block)
-                            queueDisplays.remove(block)
-                            queueTexts.remove(block)
-                            textStates.remove(block)
-                            return@suspendSyncAt
-                        }
-                        val controls = jukeboxes.controlsByBlock[block]
-                        if ((controls == null && block !in editing && block !in queueEditing) || block.type != Material.JUKEBOX) {
-                            displays.remove(block)?.remove()
-                            queueDisplays.remove(block)?.remove()
-                            queueTexts.remove(block)
-                            textStates.remove(block)
-                            return@suspendSyncAt
-                        }
-                        updateQueueDisplay(block)
-                        if (!visibility(block).main && block !in editing) {
-                            displays.remove(block)?.remove()
-                            textStates.remove(block)
-                            return@suspendSyncAt
-                        }
-                        val targetLoc = getDisplayLocation(block)
-                        val display = displays[block]?.takeIf { it.isValid } ?: create(block, targetLoc).also { displays[block] = it }
-                        if (display.location.distanceSquared(targetLoc) > 0.001) {
-                            display.teleport(targetLoc)
-                        }
-                        val position = controls?.position ?: 0
-                        val duration = controls?.duration ?: 0
-                        val live = controls?.isStream == true
-                        val state = TextState(controls?.displayTitle, controls?.paused == true,
-                            position / 1000, duration / 1000, live, duration <= 0,
-                            if (!live && duration > 0) (position.toDouble() / duration * 100).toInt().coerceIn(0, 100) else 0,
-                            if (!live && duration > 0) PlaybackDialogView.filledSegments(position, duration) else 0,
-                            controls?.autoMixStatus?.takeIf { controls.autoMixAnalysis })
-                        val previous = textStates[block]
-                        if (previous?.first !== display || previous.second != state) {
-                            val text = if (controls == null) Component.text("Playback hologram\nPreview", NamedTextColor.AQUA)
-                                else Component.text(state.title!!, NamedTextColor.GOLD)
-                                    .append(Component.text(if (state.paused) "\nPaused\n" else "\n", NamedTextColor.GRAY))
-                                    .append(PlaybackDialogView.progress(position, duration, live))
-                                    .append(state.autoMixStatus?.let { Component.text("\n$it", NamedTextColor.AQUA) } ?: Component.empty())
-                            textMethod.invoke(display, text)
-                            textStates[block] = display to state
-                        }
+                blocks.updateByChunk(voiceServer, plugin) { block ->
+                    if (!block.world.isChunkLoaded(block.x shr 4, block.z shr 4)) {
+                        displays.remove(block)
+                        queueDisplays.remove(block)
+                        queueTexts.remove(block)
+                        textStates.remove(block)
+                        return@updateByChunk
+                    }
+                    val controls = jukeboxes.controlsByBlock[block]
+                    if ((controls == null && block !in editing && block !in queueEditing) || block.type != Material.JUKEBOX) {
+                        displays.remove(block)?.remove()
+                        queueDisplays.remove(block)?.remove()
+                        queueTexts.remove(block)
+                        textStates.remove(block)
+                        return@updateByChunk
+                    }
+                    val visible = visibility(block)
+                    val base = if (visible.main || block in editing) getBaseDisplayLocation(block) else null
+                    updateQueueDisplay(block, visible.queue, base)
+                    if (base == null) {
+                        displays.remove(block)?.remove()
+                        textStates.remove(block)
+                        return@updateByChunk
+                    }
+                    val targetLoc = applyOffset(block, false, base)
+                    val display = displays[block]?.takeIf { it.isValid } ?: create(block, targetLoc).also { displays[block] = it }
+                    if (display.location.distanceSquared(targetLoc) > 0.001) {
+                        display.teleport(targetLoc)
+                    }
+                    val position = controls?.position ?: 0
+                    val duration = controls?.duration ?: 0
+                    val live = controls?.isStream == true
+                    val state = TextState(controls?.displayTitle, controls?.paused == true,
+                        position / 1000, duration / 1000, live, duration <= 0,
+                        if (!live && duration > 0) (position.toDouble() / duration * 100).toInt().coerceIn(0, 100) else 0,
+                        if (!live && duration > 0) PlaybackDialogView.filledSegments(position, duration) else 0,
+                        controls?.autoMixStatus?.takeIf { controls.autoMixAnalysis })
+                    val previous = textStates[block]
+                    if (previous?.first !== display || previous.second != state) {
+                        val text = if (controls == null) Component.text("Playback hologram\nPreview", NamedTextColor.AQUA)
+                            else Component.text(state.title!!, NamedTextColor.GOLD)
+                                .append(Component.text(if (state.paused) "\nPaused\n" else "\n", NamedTextColor.GRAY))
+                                .append(PlaybackDialogView.progress(position, duration, live))
+                                .append(state.autoMixStatus?.let { Component.text("\n$it", NamedTextColor.AQUA) } ?: Component.empty())
+                        textMethod.invoke(display, text)
+                        textStates[block] = display to state
                     }
                 }
-                delay(250)
+                delay((250L - (System.nanoTime() - started) / 1_000_000L).coerceAtLeast(1L))
             }
         }
     }
 
-    private fun updateQueueDisplay(block: Block) {
-        val queue = queueView(block)
-        if ((!visibility(block).queue || queue == null || queue.items.isEmpty()) && block !in queueEditing) {
+    private fun updateQueueDisplay(block: Block, visible: Boolean, base: Location?) {
+        val preview = block in queueEditing
+        val queue = if (visible || preview) queueView(block) else null
+        if (!preview && queue?.items.isNullOrEmpty()) {
             queueDisplays.remove(block)?.remove()
             queueTexts.remove(block)
             return
         }
-        val first = queue?.currentIndex?.coerceAtLeast(0) ?: 0
-        val shown = queue?.items?.withIndex()?.drop(first)?.take(5).orEmpty()
-        var text = Component.text(if (queue == null) "Queue hologram\nPreview" else "Queue (${queue.items.size} tracks)", NamedTextColor.AQUA)
-        for ((index, item) in shown) {
-            text = text.append(Component.text("\n${if (index == queue?.currentIndex) "▶" else "•"} ${index + 1}. ${item.title.take(60)}",
-                if (index == queue?.currentIndex) NamedTextColor.GOLD else NamedTextColor.WHITE))
-        }
-        val remaining = (queue?.items?.size ?: 0) - first - shown.size
-        if (remaining > 0) text = text.append(Component.text("\n+$remaining more", NamedTextColor.GRAY))
-        val target = getDisplayLocation(block, queue = true)
+        val target = applyOffset(block, true, base?.clone() ?: getBaseDisplayLocation(block))
         val display = queueDisplays[block]?.takeIf { it.isValid }
             ?: create(block, target).also { queueDisplays[block] = it; queueTexts.remove(block) }
         if (display.location.distanceSquared(target) > 0.001) display.teleport(target)
-        if (queueTexts[block] != text) {
-            textMethod.invoke(display, text)
-            queueTexts[block] = text
-        }
+        // Queue edits publish a new list. Unchanged views share their list, even across ticks.
+        val previous = queueTexts[block]
+        if (previous != null && previous.queue == queue) return
+        textMethod.invoke(display, queueText(queue))
+        queueTexts[block] = QueueText(queue)
     }
 
-    fun getDisplayLocation(block: Block, queue: Boolean = false): Location {
-        val base = Companion.getBaseDisplayLocation(block).add(0.0, if (queue) 1.4 else 0.0, 0.0)
+    fun getDisplayLocation(block: Block, queue: Boolean = false): Location =
+        applyOffset(block, queue, getBaseDisplayLocation(block))
+
+    private fun applyOffset(block: Block, queue: Boolean, base: Location): Location {
+        if (queue) base.add(0.0, 1.4, 0.0)
         val offset = offsets[offsetKey(block, queue)] ?: return base
-        return base.clone().add(offset.x, offset.y, offset.z)
+        return base.add(offset.x, offset.y, offset.z)
     }
 
     private val offsets = ConcurrentHashMap<String, HologramOffset>()
@@ -229,8 +244,6 @@ class JukeboxProgressDisplay(private val jukeboxes: JukeboxEventListener) : List
         val roundedZ = Math.round(z * 100.0) / 100.0
         val current = offsets[key]
         if ((current?.x ?: 0.0) == roundedX && (current?.y ?: 0.0) == roundedY && (current?.z ?: 0.0) == roundedZ) {
-            // A command may be committing an earlier, unsaved drag position.
-            if (persist) saveOffsets()
             return
         }
         if (roundedX == 0.0 && roundedY == 0.0 && roundedZ == 0.0) {
@@ -252,7 +265,7 @@ class JukeboxProgressDisplay(private val jukeboxes: JukeboxEventListener) : List
     }
 
     fun resetOffset(block: Block, queue: Boolean = false) {
-        offsets.remove(offsetKey(block, queue))
+        if (offsets.remove(offsetKey(block, queue)) == null) return
         saveOffsets()
         teleportDisplay(block, queue)
     }
@@ -264,11 +277,26 @@ class JukeboxProgressDisplay(private val jukeboxes: JukeboxEventListener) : List
     }
 
     companion object {
+        internal fun queueText(queue: QueueView?): Component {
+            if (queue == null) return Component.text("Queue hologram\nPreview", NamedTextColor.AQUA)
+            val items = queue.items
+            val first = queue.currentIndex.coerceIn(0, items.size)
+            val end = first + minOf(5, items.size - first)
+            var text = Component.text("Queue (${items.size} tracks)", NamedTextColor.AQUA)
+            for (index in first until end) {
+                val current = index == queue.currentIndex
+                text = text.append(Component.text("\n${if (current) "▶" else "•"} ${index + 1}. ${items[index].title.take(60)}",
+                    if (current) NamedTextColor.GOLD else NamedTextColor.WHITE))
+            }
+            if (end < items.size) text = text.append(Component.text("\n+${items.size - end} more", NamedTextColor.GRAY))
+            return text
+        }
+
         fun getDisplayLocation(block: Block): Location = getBaseDisplayLocation(block)
 
         fun getBaseDisplayLocation(block: Block): Location {
             val aboveBlock = block.getRelative(0, 1, 0)
-            val container = aboveBlock.state.playlistContainer()
+            val container = aboveBlock.getState(false).playlistContainer()
             if (container == null) {
                 return block.location.add(0.5, 1.35, 0.5)
             }
@@ -324,7 +352,7 @@ class JukeboxProgressDisplay(private val jukeboxes: JukeboxEventListener) : List
         }
     }
 
-    private fun create(block: Block, location: Location = getDisplayLocation(block)): Entity {
+    private fun create(block: Block, location: Location): Entity {
         val display = block.world.spawnEntity(location, displayType!!)
         try {
             display.isPersistent = false

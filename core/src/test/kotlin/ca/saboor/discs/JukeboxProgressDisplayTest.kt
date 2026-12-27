@@ -1,6 +1,9 @@
 package ca.saboor.discs
 
+import ca.saboor.discs.command.subcommand.PlaylistCommand.QueueItem
+import ca.saboor.discs.command.subcommand.PlaylistCommand.QueueView
 import ca.saboor.discs.event.JukeboxProgressDisplay
+import net.kyori.adventure.text.TextComponent
 import java.lang.reflect.Proxy
 import org.bukkit.Location
 import org.bukkit.Material
@@ -15,6 +18,22 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
 class JukeboxProgressDisplayTest {
+    @Test fun `queue hologram reads just the five displayed entries and reports the remaining count`() {
+        val reads = mutableListOf<Int>()
+        val items = object : AbstractList<QueueItem>() {
+            override val size = 10000
+            override fun get(index: Int): QueueItem {
+                reads.add(index)
+                return QueueItem("Track $index", "")
+            }
+        }
+        val text = JukeboxProgressDisplay.queueText(QueueView(items, 4000, 0))
+        assertEquals((4000..4004).toList(), reads)
+        assertEquals("\n▶ 4001. Track 4000", (text.children().first() as TextComponent).content())
+        assertEquals("\n+5995 more", (text.children().last() as TextComponent).content())
+        assertEquals(1, JukeboxProgressDisplay.queueText(QueueView(items, 9999, 0)).children().size)
+    }
+
 
     private fun <T> proxy(type: Class<T>, call: (String, Array<out Any?>?) -> Any?): T = type.cast(
         Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { instance, method, args ->
