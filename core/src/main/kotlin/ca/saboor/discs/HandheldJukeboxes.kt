@@ -1,8 +1,9 @@
 package ca.saboor.discs
 
+import ca.saboor.discs.audio.VoiceSourceSetup
 import ca.saboor.discs.bridge.VoiceBridgeCompat
 import ca.saboor.discs.settings.JukeboxPayload
-import ca.saboor.discs.svc.SvcDiscsPlugin
+import ca.saboor.discs.svc.VoiceChatOutput
 import ca.saboor.discs.utils.extend.suspendSyncFor
 import com.google.gson.Gson
 import java.util.UUID
@@ -48,7 +49,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
     private val manager: PlasmoAudioPlayerManager by getter()
     private val voiceServer: PlasmoVoiceServer? by getterOrNull()
     private val sourceLine: ServerSourceLine? by getterOrNull()
-    private val svc: SvcDiscsPlugin? by getterOrNull()
+    private val svc: VoiceChatOutput? by getterOrNull()
     private val payload = JukeboxPayload(NamespacedKey.fromString("vc-addon-discs:handheld_jukebox")!!)
     private val idKey = NamespacedKey.fromString("vc-addon-discs:handheld_jukebox_id")!!
     private val bundleMaterial = Material.matchMaterial("BUNDLE")
@@ -486,33 +487,31 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                     val track = manager.getTrack(song.identifier).await()
                     if (session.restart.get() != null) continue
                     session.controls.title = track.info.title
+                    val sources = VoiceSourceSetup(coroutineContext.job)
                     val destinations = suspendSyncFor(player, voiceServer, plugin) {
                         if (currentItem() == null) return@suspendSyncFor null
                         val pvPlayer = if (svc?.hasClient(player.uniqueId) != true &&
                             VoiceBridgeCompat.isPlayerListeningOnPv(player.uniqueId, voiceServer)) {
                             voiceServer?.let { player.asVoicePlayer(it) }
                         } else null
-                        val pv = pvPlayer?.let { vp -> sourceLine?.createPlayerSource(vp, !config.monoSources)?.apply {
+                        val pv = pvPlayer?.let { vp -> sourceLine?.createPlayerSource(vp, !config.monoSources)?.also(sources::register)?.apply {
                             setName("Handheld Jukebox")
                             if (filters.isNotEmpty()) removeFilter(filters.first())
                         } }
-                        val channel = svc?.createEntityChannel(player, config.goatHorn.distance.toFloat())?.apply {
-                            setFilter { sp -> svc?.hasClient(sp.uuid) == true }
-                        }
+                        val channel = svc?.createEntityChannel(player, config.goatHorn.distance.toFloat())
                         pv to channel
                     } ?: break
                     val (pv, channel) = destinations
                     if (pv == null && channel == null) error("Connect a supported voice chat client to play music.")
-                    try {
-                        val audio = manager.startTrackJob(track, pvSource = pv, distance = config.goatHorn.distance,
-                            svcChannel = channel, controls = session.controls)
-                        session.audio = audio
-                        if (session.restart.get() != null) audio.cancel()
-                        try { audio.join() } finally {
-                            withContext(NonCancellable) { audio.cancelAndJoin() }
-                            session.audio = null
-                        }
-                    } finally { pv?.remove() }
+                    val audio = manager.startTrackJob(track, pvSource = pv, distance = config.goatHorn.distance,
+                        svcChannel = channel, controls = session.controls)
+                    sources.handOff()
+                    session.audio = audio
+                    if (session.restart.get() != null) audio.cancel()
+                    try { audio.join() } finally {
+                        withContext(NonCancellable) { audio.cancelAndJoin() }
+                        session.audio = null
+                    }
                     if (session.restart.get() != null) continue
                     if (session.controls.failure != null) error(session.controls.failure!!)
                     val more = suspendSyncFor(player, voiceServer, plugin) {

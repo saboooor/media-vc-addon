@@ -1,7 +1,7 @@
 package ca.saboor.discs.audio
 
 import ca.saboor.discs.PlaybackControls
-import de.maxhenkel.voicechat.api.audiochannel.AudioChannel
+import ca.saboor.discs.svc.VoiceChatOutput
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -70,13 +70,11 @@ class SharedAudioBackendTest {
                     else -> null
                 }
             } as ServerProximitySource<*>
-            val svc = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(AudioChannel::class.java)) { _, method, args ->
-                when (method.name) {
-                    "send" -> { svcFrames += args[0] as ByteArray; null }
-                    "flush" -> { flushed.incrementAndGet(); null }
-                    else -> null
-                }
-            } as AudioChannel
+            val svc = object : VoiceChatOutput.Channel {
+                override val id = java.util.UUID.randomUUID()
+                override fun send(packet: ByteArray) { svcFrames += packet }
+                override fun flush() { flushed.incrementAndGet() }
+            }
             val controls = PlaybackControls().apply { togglePause() }
             try {
                 val job = manager.startTrackJob(load(loader), pv, 32, svc, controls)
