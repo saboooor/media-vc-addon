@@ -433,6 +433,67 @@ class PlaybackControlsTest {
         decoder.position = 0L
         controls.attach(decoder.player)
         assertEquals(0L, decoder.position)
+        assertEquals(0L, controls.initialPositionMs)
+        assertEquals(0L, controls.position)
+    }
+
+    @Test fun `a shortened disc resumes at the same playable position for controls and decoder`() {
+        val controls = PlaybackControls(initialPositionMs = 120_000L)
+        val decoder = Decoder().apply { position = 0L }
+        controls.attach(decoder.player, null, 90_000L)
+        assertTrue(controls.position < controls.duration, "Playback would end before the first frame")
+        assertEquals(decoder.position, controls.position)
+        assertEquals(0L, controls.initialPositionMs)
+        assertNull(controls.transmittedPositionMs)
+    }
+
+    @Test fun `an exact restart clamps both clocks when the new decoder is shorter`() {
+        val controls = PlaybackControls(initialPositionMs = 120_000L).copyForRestart()
+        val decoder = Decoder()
+        controls.normalizeStartPosition(decoder.track)
+        // Linked screens can read the position before the audio job has attached its player.
+        assertEquals(89_999L, controls.initialPositionMs)
+        controls.attach(decoder.player, null, 90_000L)
+        assertEquals(89_999L, decoder.position)
+        assertEquals(decoder.position, controls.position)
+        assertEquals(decoder.position, controls.initialPositionMs)
+    }
+
+    @Test fun `a nonseekable resume discards the saved position before the first frame`() {
+        val controls = PlaybackControls(initialPositionMs = 45_000L)
+        val decoder = Decoder(seekable = false, stream = true).apply { position = 0L }
+        controls.attach(decoder.player, null, 90_000L)
+        assertEquals(0L, controls.position)
+        assertEquals(0L, controls.initialPositionMs)
+        assertNull(controls.transmittedPositionMs)
+    }
+
+    @Test fun `a pending seek is the position for restart and late attachment while the decoder catches up`() {
+        val controls = PlaybackControls()
+        val decoder = Decoder()
+        controls.attach(decoder.player, null, 90_000L)
+        controls.frameSent(decoder.player, 30_000L)
+        controls.seekTo(0L)
+        decoder.position = 30_000L // The decoder still reports its pre-seek clock.
+        assertEquals(0L, controls.copyForRestart().initialPositionMs)
+        val late = Decoder()
+        controls.attach(late.player)
+        assertEquals(0L, late.position)
+        assertNull(controls.transmittedPositionMs)
+        controls.frameSent(decoder.player, 20L)
+        assertEquals(20L, controls.position)
+    }
+
+    @Test fun `a seek holds its known duration only until the first new frame`() {
+        val controls = PlaybackControls()
+        val decoder = Decoder()
+        controls.attach(decoder.player, null, 87_000L)
+        controls.seekTo(90_000L)
+        assertEquals(86_999L, controls.position)
+        assertEquals(87_000L, controls.duration)
+        controls.frameSent(decoder.player, 86_999L)
+        assertEquals(90_000L, controls.duration)
+        assertEquals(86_999L, controls.transmittedPositionMs)
     }
 }
 

@@ -9,6 +9,7 @@ import kotlinx.coroutines.CompletableDeferred
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.filter.FloatPcmAudioFilter
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.filter.PcmFilterFactory
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.AudioPlayer
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrack
 
 /** One logical playback, shared by the PV and SVC decoders. */
 class PlaybackControls(
@@ -178,12 +179,12 @@ class PlaybackControls(
         sentAudioMs += 20
         val rawPosition = if (track is JellyfinTranscodedTrack) track.absoluteFramePosition(timecodeMs) else timecodeMs
         transmission = Transmission(timescaleClock.sent(rawPosition), sequence, playbackRate)
-        startingDuration = null
+        bufferingDuration = null
     }
-    // DelegatedAudioTrack can hold its monitor until playback drains. Reading its
-    // clock during startup can block the same thread that must consume those frames.
-    @Volatile private var startingDuration: Long? = null
-    val position: Long get() = transmittedPositionMs ?: if (startingDuration != null) initialPositionMs
+    // During startup and seeks the decoder may still report its old position or hold its
+    // monitor until frames drain. Use the requested clock until a frame is transmitted.
+    @Volatile private var bufferingDuration: Long? = null
+    val position: Long get() = transmittedPositionMs ?: if (bufferingDuration != null) initialPositionMs
         else players.firstOrNull()?.playingTrack?.position?.takeIf { it > 0 } ?: initialPositionMs
     @Volatile private var trimmedEndMs: Long? = null
     @Volatile private var trimmedStartMs = 0L
@@ -195,15 +196,14 @@ class PlaybackControls(
     }
     /** Late background scans can trim the end without resetting a running seek clock. */
     internal fun setSongEnd(endMs: Long) { trimmedEndMs = endMs }
-    val duration: Long get() = (startingDuration ?: players.firstOrNull()?.playingTrack?.duration ?: 0).let { raw ->
+    val duration: Long get() = (bufferingDuration ?: players.firstOrNull()?.playingTrack?.duration ?: 0).let { raw ->
         trimmedEndMs?.let { minOf(raw, it) } ?: raw
     }
     val isStream: Boolean get() = players.firstOrNull()?.playingTrack?.let {
         it.info.isStream && (it as? JellyfinTranscodedTrack)?.canRestart != true
     } == true
-    val seekable: Boolean get() = players.firstOrNull()?.playingTrack?.let {
-        it.isSeekable || (it as? JellyfinTranscodedTrack)?.canRestart == true
-    } == true
+    private fun AudioTrack.canSeek() = isSeekable || (this as? JellyfinTranscodedTrack)?.canRestart == true
+    val seekable: Boolean get() = players.firstOrNull()?.playingTrack?.canSeek() == true
 
     private fun jellyfinTrack() = players.firstOrNull()?.playingTrack as? JellyfinTranscodedTrack
     val hasJellyfinAudioTracks: Boolean get() = jellyfinTrack()?.audioTracks != null
@@ -217,12 +217,9 @@ class PlaybackControls(
             val current = player.playingTrack as? JellyfinTranscodedTrack ?: return false
             player to current.withAudioTrack(track, target).also { it.userData = current.userData }
         }
-        transmission = null
-        initialPositionMs = target
-        timescaleClock.reset(target)
-        replacements.forEach { (player, replacement) -> player.stopTrack(); player.playTrack(replacement) }
-        spectrum.reset(); mixAnalysis.reset(); lastDetectedBpm = null
-        onSeek?.invoke(target)
+        applySeek(target, duration) {
+            replacements.forEach { (player, replacement) -> player.stopTrack(); player.playTrack(replacement) }
+        }
         return true
     }
 
@@ -238,18 +235,28 @@ class PlaybackControls(
 
     fun attach(player: AudioPlayer, channel: Int? = null) = attach(player, channel, null)
 
+    /** Resolve the same resume position for linked video and the asynchronous audio startup. */
+    internal fun normalizeStartPosition(track: AudioTrack, durationBeforeStart: Long? = null) {
+        if (initialPositionMs <= 0L) return
+        val length = durationBeforeStart ?: track.duration
+        val target = when {
+            !track.canSeek() -> 0L
+            length <= 0L || initialPositionMs < length - 1_000L -> return
+            exactInitialPosition -> initialPositionMs.coerceAtMost(length - 1)
+            else -> 0L
+        }
+        initialPositionMs = target
+        timescaleClock.reset(target)
+    }
+
     @Synchronized internal fun attach(player: AudioPlayer, channel: Int?, durationBeforeStart: Long?) {
-        if (players.isEmpty()) startingDuration = durationBeforeStart
+        if (players.isEmpty()) bufferingDuration = durationBeforeStart
         val current = players.firstOrNull()?.playingTrack
         if (current != null) {
             seekPlayer(player, position)
         } else if (initialPositionMs > 0L) {
-            val track = player.playingTrack
-            val length = startingDuration ?: track?.duration ?: 0L
-            val target = if (length > 0 && initialPositionMs >= length - 1000) {
-                if (exactInitialPosition) initialPositionMs.coerceAtMost((length - 1).coerceAtLeast(0L)) else 0L
-            } else initialPositionMs
-            if (target > 0L) seekPlayer(player, target)
+            player.playingTrack?.let { normalizeStartPosition(it, durationBeforeStart) }
+            if (initialPositionMs > 0L) seekPlayer(player, initialPositionMs)
         }
         player.isPaused = paused
         player.volume = effectiveVolume()
@@ -260,7 +267,7 @@ class PlaybackControls(
 
     @Synchronized fun detach(player: AudioPlayer) {
         players.remove(player)
-        if (players.isEmpty()) startingDuration = null
+        if (players.isEmpty()) bufferingDuration = null
         channels.remove(player)
     }
 
@@ -292,11 +299,18 @@ class PlaybackControls(
 
     @Synchronized fun seekTo(positionMs: Long) {
         if (!seekable) return
-        val target = positionMs.coerceIn(trimmedStartMs.coerceAtMost((duration - 1).coerceAtLeast(0)), (duration - 1).coerceAtLeast(0))
+        val length = duration
+        val last = (length - 1).coerceAtLeast(0)
+        val target = positionMs.coerceIn(trimmedStartMs.coerceAtMost(last), last)
+        applySeek(target, length) { players.forEach { seekPlayer(it, target) } }
+    }
+
+    private inline fun applySeek(target: Long, length: Long, updatePlayers: () -> Unit) {
+        initialPositionMs = target
+        bufferingDuration = length
         transmission = null
         timescaleClock.reset(target)
-        initialPositionMs = target
-        players.forEach { seekPlayer(it, target) }
+        updatePlayers()
         spectrum.reset()
         mixAnalysis.reset()
         lastDetectedBpm = null

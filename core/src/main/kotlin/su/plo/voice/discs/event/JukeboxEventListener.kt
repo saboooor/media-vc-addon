@@ -514,6 +514,8 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     }
                 }
 
+            // The screen may start before the decoder attaches to the playback controls.
+            controls.normalizeStartPosition(track)
             if (controls.transitionPartner == null) screenManager?.prepareVideo(block, controls.videoPreroll)
             val job = if (noteBlock == null) audioPlayerManager.startTrackJob(
                 track = track, pvSource = pvSource, distance = distance,

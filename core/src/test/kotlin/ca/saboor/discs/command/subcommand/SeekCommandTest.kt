@@ -120,6 +120,23 @@ class SeekCommandTest {
         }
     }
 
+    @Test fun `a second relative command before new audio uses the first seek target`() {
+        val decoder = Decoder()
+        val controls = PlaybackControls()
+        jukeboxes.controlsByBlock[block] = controls
+        controls.attach(decoder.player, null, 90_000L)
+        controls.frameSent(decoder.player, 30_000L)
+        val video = mutableListOf<Long>()
+        controls.onSeek = { video += it }
+        seek("0")
+        decoder.position = 30_000L
+        seek("+5")
+        assertEquals(listOf(0L, 5_000L), video)
+        assertEquals(5_000L, controls.position)
+        assertEquals(5_000L, decoder.position)
+        assertNull(controls.transmittedPositionMs)
+    }
+
     @Test fun `the far half of a double chest controls the jukebox beneath its partner`() {
         val air = proxy(Block::class.java) { _, _ -> Material.AIR }
         val partner = proxy(Block::class.java) { _, _ -> block }

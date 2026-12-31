@@ -53,6 +53,23 @@ class PlaybackMenusTest {
         }
     }
 
+    @Test fun `repeated paused seeks use the requested position for both playback and linked video`() {
+        val controls = PlaybackControls()
+        val decoder = PlaybackControlsTest.Decoder()
+        controls.attach(decoder.player, null, 90_000L)
+        controls.frameSent(decoder.player, 30_000L)
+        controls.togglePause()
+        val video = mutableListOf<Long>()
+        controls.onSeek = { video += it }
+        assertTrue(PlaybackMenus.applySeek(controls, "seek_minus_15"))
+        decoder.position = 30_000L // A paused decoder has not yet applied the first seek.
+        assertTrue(PlaybackMenus.applySeek(controls, "seek_plus_5"))
+        assertEquals(listOf(15_000L, 20_000L), video)
+        assertEquals(20_000L, decoder.position)
+        assertTrue(controls.paused)
+        assertNull(controls.transmittedPositionMs)
+    }
+
     @Test fun `portable and placed volume menus differ only in callback routing`() {
         val placed = PlaybackMenus.volume("/disc control token ", 40, true)
         val portable = PlaybackMenus.volume("/disc portable token ", 40, true)
