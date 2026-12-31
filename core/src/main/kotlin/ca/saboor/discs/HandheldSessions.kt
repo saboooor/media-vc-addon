@@ -7,8 +7,9 @@ import kotlinx.coroutines.*
 
 /** A carried device can change hands while an older inventory check is still queued. */
 internal class HandheldSessions {
-    class Session(val owner: UUID, val device: HandheldJukeboxes.Device) {
-        @Volatile var controls = PlaybackControls(initialVolume = device.volume, initialFilterConfig = device.effects)
+    class Session(val owner: UUID, val device: HandheldJukeboxes.Device, skipFrom: PlaybackControls?) {
+        @Volatile var controls = skipFrom?.nextTrack()
+            ?: PlaybackControls(initialVolume = device.volume, initialFilterConfig = device.effects)
         val restart = AtomicReference<PlaybackControls?>()
         @Volatile var audio: Job? = null
         lateinit var job: Job
@@ -23,10 +24,13 @@ internal class HandheldSessions {
         owner: UUID,
         device: HandheldJukeboxes.Device,
         stillCarried: suspend () -> Boolean,
+        skipFrom: PlaybackControls? = null,
         playback: suspend CoroutineScope.(Session) -> Unit
     ): Job {
         val id = UUID.fromString(device.id)
-        val session = Session(owner, device)
+        // A manual skip replaces the playback job but continues the same shuffle pass.
+        if (skipFrom == null) device.resetOrder()
+        val session = Session(owner, device, skipFrom)
         session.job = scope.launch(start = CoroutineStart.LAZY) {
             val monitor = launch {
                 while (isActive) {

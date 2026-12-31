@@ -2,6 +2,7 @@ package ca.saboor.discs
 
 import ca.saboor.discs.audio.VoiceSourceSetup
 import ca.saboor.discs.bridge.VoiceBridgeCompat
+import ca.saboor.discs.command.subcommand.QueueIndexMap
 import ca.saboor.discs.settings.JukeboxPayload
 import ca.saboor.discs.svc.VoiceChatOutput
 import ca.saboor.discs.utils.extend.suspendSyncFor
@@ -65,13 +66,21 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                       var effects: ca.saboor.discs.audio.AudioFilterConfig = ca.saboor.discs.audio.AudioFilterConfig()) {
         @Transient private var played = mutableSetOf<Int>()
         fun resetOrder() { played.clear() }
-        fun replaceQueue(next: List<Song>, current: Song? = queue.getOrNull(selected)) {
-            val index = if (current == null) -1 else next.indexOfFirst {
-                it.identifier == current.identifier && it.itemData == current.itemData
+        /** Returns whether the selected physical disc survived this edit. */
+        fun replaceQueue(next: List<Song>): Boolean {
+            fun slots(songs: List<Song>) = songs.mapIndexed { index, song ->
+                song.slot.takeIf { it in 0 until MAX_DISCS } ?: index
             }
+            val indices = QueueIndexMap(slots(queue), slots(next)) { from, to ->
+                val old = queue[from]
+                // Legacy entries acquire their serialized item data on first opening the menu.
+                old.identifier == next[to].identifier && (old.itemData == null || old.itemData == next[to].itemData)
+            }
+            val index = indices[selected]
+            played = indices.remap(played)
             queue.clear(); queue.addAll(next)
             selected = if (index >= 0) index else selected.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
-            resetOrder()
+            return index >= 0
         }
         fun enqueue(song: Song): Boolean {
             if (queue.size >= MAX_DISCS) return false
@@ -235,9 +244,10 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             else overflow += decoded[index]
         }
         // Save the migrated, physical inventory before returning legacy overflow.
-        val old = device.queue.getOrNull(device.selected)
         val updated = (0 until MAX_DISCS).mapNotNull { slot -> menu.view.getItem(slot)?.let { song(it, slot) } }
-        if (updated != device.queue) device.replaceQueue(updated, old)
+        if (updated != device.queue && !device.replaceQueue(updated)) {
+            active.stop(UUID.fromString(device.id), player.uniqueId)
+        }
         write(item, device)
         overflow.forEach { disc -> player.inventory.addItem(disc).values.forEach { player.world.dropItemNaturally(player.location, it) } }
         player.openInventory(menu.view)
@@ -250,10 +260,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
         }
         val device = menu.device
         if (next == device.queue) return
-        val current = device.queue.getOrNull(device.selected)
-        val previousId = current?.identifier
-        device.replaceQueue(next, current)
-        if (current == null || next.none { it.identifier == previousId && it.itemData == current.itemData }) {
+        if (!device.replaceQueue(next)) {
             active.stop(UUID.fromString(device.id), player.uniqueId)
         }
         write(item, device)
@@ -373,9 +380,12 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
             }
             action == "pause" -> controls?.togglePause()
             action == "stop" -> active.stop(id, player.uniqueId)
-            action == "skip" -> { active.stop(id, player.uniqueId); if (device.advance()) play(player, device) }
+            action == "skip" -> {
+                if (controls == null) return
+                if (device.advance()) play(player, device, controls) else active.stop(id, player.uniqueId)
+            }
             action == "loop" -> device.loop = !device.loop
-            action == "shuffle" -> device.shuffle = !device.shuffle
+            action == "shuffle" -> { device.shuffle = !device.shuffle; device.resetOrder() }
             action.startsWith("volume_") -> {
                 val amount = action.substringAfterLast('_').toIntOrNull() ?: return
                 val old = device.volume
@@ -461,14 +471,13 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
         }
     }
 
-    private fun play(player: Player, device: Device) {
+    private fun play(player: Player, device: Device, skipFrom: PlaybackControls? = null) {
         val id = UUID.fromString(device.id)
         if (device.queue.isEmpty()) {
             active.stop(id, player.uniqueId)
             return
         }
-        device.resetOrder()
-        active.start(scope, player.uniqueId, device, stillCarried = {
+        active.start(scope, player.uniqueId, device, skipFrom = skipFrom, stillCarried = {
             suspendSyncFor(player, voiceServer, plugin) {
                 player.isOnline && !player.isDead && carried(player, id) != null
             }
@@ -521,9 +530,7 @@ class HandheldJukeboxes : Listener, PluginKoinComponent {
                         hasNext
                     }
                     if (!more) break
-                    val wasPaused = session.controls.paused
-                    session.controls = PlaybackControls(initialVolume = device.volume, initialFilterConfig = device.effects)
-                    if (wasPaused) session.controls.togglePause()
+                    session.controls = session.controls.nextTrack()
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {

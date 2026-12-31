@@ -11,6 +11,31 @@ class HandheldSessionsTest {
     private val device = HandheldJukeboxes.Device()
     private val id = UUID.fromString(device.id)
 
+    @Test fun `manual skip preserves pause and shuffle history while a new play starts a fresh pass`() = runBlocking {
+        device.shuffle = true
+        device.enqueue(HandheldJukeboxes.Song("a", "A"))
+        device.enqueue(HandheldJukeboxes.Song("b", "B"))
+        try {
+            val first = sessions.start(this, owner, device, { true }) { awaitCancellation() }
+            val controls = sessions[id, owner]!!.controls
+            controls.togglePause()
+            assertTrue(device.advance())
+            sessions.start(this, owner, device, { true }, skipFrom = controls) { awaitCancellation() }
+            assertTrue(first.isCancelled)
+            val skipped = sessions[id, owner]!!.controls
+            assertNotSame(controls, skipped)
+            assertTrue(skipped.paused)
+            assertFalse(device.advance(), "Both discs have been visited")
+
+            assertTrue(device.advance())
+            sessions.start(this, owner, device, { true }) { awaitCancellation() }
+            assertFalse(sessions[id, owner]!!.controls.paused)
+            assertTrue(device.advance(), "An explicit play starts a fresh pass")
+        } finally {
+            sessions.stopAll()
+        }
+    }
+
     @Test fun `a late inventory check cannot stop a replacement session`() = runBlocking {
         val entered = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
