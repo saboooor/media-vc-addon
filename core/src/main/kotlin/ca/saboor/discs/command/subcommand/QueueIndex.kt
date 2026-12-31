@@ -32,14 +32,6 @@ internal class QueueIndexMap(
     }
 }
 
-/** Follow the same occurrence when identical discs appear more than once. */
-internal fun <T> remapQueueIndex(previous: List<T>, updated: List<T>, index: Int, current: T): Int {
-    var occurrence = 0
-    for (i in 0 until minOf(index, previous.size)) if (previous[i] == current) occurrence++
-    for (i in updated.indices) if (updated[i] == current && occurrence-- == 0) return i
-    return -1
-}
-
 internal data class QueueTrackKey(val identifier: String, val occurrence: Int)
 
 /** Identify repeated copies of a song by their position among discs with the same identifier. */

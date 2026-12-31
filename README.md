@@ -111,7 +111,7 @@ For playlists, sneak-right-click the jukebox with both hands empty. For standalo
 - Use a two-column button menu to pause/resume, select queue tracks, seek backward or forward in steps that fit the track, and adjust volume from 0–100%.
 - Click a queue track to jump to it, or stop playback entirely. Play/Pause, Refresh, and Stop playback share the first row, with Crossfade settings immediately after them.
 - Eject the disc explicitly, or play a stopped disc again.
-- View the complete chest queue as clickable track buttons with disc icons, numbered tracks, and the current track highlighted. Click a track to jump to it immediately (clicking the current track restarts it). Playback continues from the selected track in slot order.
+- View the complete chest queue as clickable track buttons with disc icons, numbered tracks, and the current track highlighted. Click a track to jump to it immediately (clicking the current track restarts it). Playback continues from the selected track in slot order. If someone edits the chest while the menu is open, buttons follow moved discs. Removing a disc cancels its pending jump.
 - A floating text display above the jukebox updates progress automatically four times per second, with percentage and elapsed/total time. Live streams show a LIVE indicator and elapsed time. Displays are removed when playback stops, the chunk unloads, or the plugin disables. Text displays require Minecraft 1.19.4 or newer.
 - Buttons use Minecraft item icons, following Lumistones' sprite labels.
 - Crossfade settings open in their own dialog, with a button to return to playback.
@@ -400,7 +400,8 @@ in, take them out, shift-click, use hotbar keys, or drag them just as in a chest
 disc moves it out of your inventory; taking it back returns the same item with its original
 material and metadata. There are no queue buttons or placeholder discs. Playback follows
 slot order. Removing the currently playing disc stops playback; moving it to another slot
-preserves the selection. Close the chest and right-click the device again to return to controls.
+preserves the selection. Skipping while paused keeps the next disc paused. Skips and queue edits
+preserve the current shuffle pass. Close the chest and right-click the device again to return to controls.
 
 The playback dialog provides play/pause, skip, stop, seeking, loop/shuffle, volume, and the
 same audio-effects and equalizer menus as a placed jukebox. Volume, queue modes, and effects

@@ -149,7 +149,8 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
     /** Commands belong to a running queue. Unloading the block retires them with its job. */
     internal class QueueState(items: List<QueueItem>) {
         lateinit var job: Job
-        private var items = items
+        // A button holds the exact entry it displayed. Equal titles and icons can be different discs.
+        private var items = items.map { it.copy() }
         @Volatile var currentIndex = 0
         @Volatile var crossfadeSeconds = 3
         @Volatile var lastCrossfadeSeconds = 3
@@ -159,14 +160,23 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
         private var skip: Skip? = null
 
         @Synchronized fun view() = QueueView(items, currentIndex, crossfadeSeconds)
-        @Synchronized fun requestSkip(target: Int? = null) {
-            if (target == null || target in items.indices) skip = Skip(target)
+        @Synchronized fun requestSkip() { skip = Skip(null) }
+        @Synchronized fun requestJump(item: QueueItem): Boolean {
+            val target = items.indexOfFirst { it === item }
+            if (target < 0) return false
+            skip = Skip(target)
+            return true
         }
         @Synchronized fun takeSkip(): Skip? = skip.also { skip = null }
-        @Synchronized fun refresh(updated: List<QueueItem>, index: Int, remap: (Int) -> Int) {
+        @Synchronized fun refresh(updated: List<QueueItem>, index: Int, indices: QueueIndexMap) {
             // A removed jump target must not turn into an unintended skip.
-            skip?.target?.let { skip = remap(it).takeIf(updated.indices::contains)?.let(::Skip) }
-            items = updated
+            skip?.target?.let { skip = indices[it].takeIf { it >= 0 }?.let(::Skip) }
+            val retained = arrayOfNulls<QueueItem>(updated.size)
+            for ((from, item) in items.withIndex()) {
+                val to = indices[from]
+                if (to >= 0) retained[to] = item
+            }
+            items = updated.mapIndexed { to, item -> retained[to] ?: item.copy() }
             currentIndex = index
         }
     }
@@ -242,9 +252,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
         queueStates.remove(block)?.job?.cancel()
     }
 
-    fun jumpToTrack(block: Block, index: Int) {
-        queueStates[block]?.requestSkip(index)
-    }
+    fun jumpToTrack(block: Block, item: QueueItem) = queueStates[block]?.requestJump(item) == true
 
     fun skipTrack(block: Block) {
         queueStates[block]?.requestSkip()
@@ -519,7 +527,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
             val order = ChestQueueOrder()
             var index = initialIndex?.takeIf { it in discs.indices } ?: layout.current.coerceAtLeast(0)
             var activeDisc = discs[index]
-            val played = mutableSetOf<Int>()
+            var played = mutableSetOf<Int>()
             // Read the same next slot as Minecraft's chest menu on the owning region.
             var nativeNext: Int? = null
             suspend fun next(commit: Boolean): Int? {
@@ -546,8 +554,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
             var parkOnEnd = false
             var refreshTicks = 0
             var envelope: MixEnvelope? = null
-            var outgoingDisc: ItemStack? = null
-            var outgoingIndex = 0
+            var outgoingIndex = -1
             var recoveryStart = 0L
             var recoveryGain = 1.0
             var recoveryTempo = 1.0
@@ -618,10 +625,10 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
                 current?.cancelAndJoin()
                 controls.transitionPartner = null
                 current = old; controls = oldState
-                activeDisc = outgoingDisc ?: activeDisc
-                index = remapQueueIndex(liveDiscs, liveDiscs, outgoingIndex, activeDisc)
+                index = outgoingIndex
+                activeDisc = liveDiscs[index]
                 state.currentIndex = index
-                outgoing = null; oldControls = null; outgoingDisc = null; envelope = null
+                outgoing = null; oldControls = null; envelope = null
                 controls.setMixBassGain(1.0)
                 controls.setMixPasses()
                 recoveryGain = controls.currentGain; recoveryTempo = controls.mixTempoFactor; recoveryStart = controls.sentAudioMs
@@ -655,7 +662,6 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
                 } else {
                     val previous = current
                     val previousControls = controls
-                    val previousDisc = activeDisc
                     val previousIndex = index
                     val cue = if (ready?.track?.isSeekable == true) mixPlan?.cueMs ?: 0L else 0L
                     val nextControls = controls.nextTrack(gain = 0.0, cueMs = cue)
@@ -670,7 +676,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
                     envelope = MixEnvelope(fade, previousControls.currentGain, mixPlan?.incomingGain ?: 1.0,
                         mixPlan?.beatAligned == true, mixPlan?.tempoFactor ?: 1.0, previousControls.mixTempoFactor)
                     outgoing = previous; oldControls = previousControls
-                    outgoingDisc = previousDisc; outgoingIndex = previousIndex
+                    outgoingIndex = previousIndex
                     controls = nextControls; current = next
                 }
                 preparing?.cancel(); preparing = null; preparingKey = null
@@ -726,7 +732,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
                         controls.transitionPartner = null
                         preparing?.cancelAndJoin(); preparing = null; preparingKey = null
                         current?.cancelAndJoin()
-                        outgoing?.cancelAndJoin(); outgoing = null; oldControls = null; outgoingDisc = null; envelope = null
+                        outgoing?.cancelAndJoin(); outgoing = null; oldControls = null; envelope = null
                         mixCommitment.clear()
                         fadeOutStart = null; haltAtEnd = false
                         recoveryGain = 1.0; recoveryTempo = 1.0; recoveryStart = 0L
@@ -742,29 +748,29 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
                     }
                     if (state.inventoryChanged.getAndSet(false) || ++refreshTicks >= 40 || current?.isActive != true) {
                         refreshTicks = 0
-                        val updated = suspendSyncAt(block.location, voiceServer, plugin) {
+                        val changed = suspendSyncAt(block.location, voiceServer, plugin) {
                             if (queueStates[block] !== state) return@suspendSyncAt null
                             val liveChest = container(block) ?: return@suspendSyncAt null
                             val box = block.getState(false) as? Jukebox ?: return@suspendSyncAt null
                             if (box.record != activeDisc) return@suspendSyncAt null
                             nativeNext = native?.nextSlot(box, liveChest)
-                            contents(liveChest)
-                        } ?: break
-                        if (!layout.matches(updated)) {
-                            val previous = liveDiscs
+                            val updated = contents(liveChest)
+                            if (layout.matches(updated)) return@suspendSyncAt false
+
+                            // Compare item data and publish the new queue in the same region tick.
+                            val previous = layout
                             layout = DiscLayout(activeDisc, updated, layout.cursor)
                             liveDiscs = layout.tracks
-                            val (newKeys, items) = suspendSyncAt(block.location, voiceServer, plugin) {
-                                mixKeys(liveDiscs) to queueItems(liveDiscs)
-                            }
-                            keys = newKeys
+                            val indices = previous.indexMapTo(layout)
+                            keys = mixKeys(liveDiscs)
                             index = layout.current
-                            state.refresh(items, index) { target ->
-                                remapQueueIndex(previous, liveDiscs, target, previous[target])
-                            }
-                            outgoingDisc?.let { outgoingIndex = remapQueueIndex(previous, liveDiscs, outgoingIndex, it) }
-                            order.reset()
-                            played.clear()
+                            state.refresh(queueItems(liveDiscs), index, indices)
+                            outgoingIndex = indices[outgoingIndex]
+                            order.remap(indices)
+                            played = indices.remap(played)
+                            true
+                        } ?: break
+                        if (changed) {
                             preparing?.cancel(); preparing = null; preparingKey = null
                         }
                     }
@@ -817,7 +823,7 @@ class PlaylistCommand(private val jukeboxes: JukeboxEventListener, private val n
                         }
                         // No fade clock advances until incoming audio is transmitted, including live streams.
                         if (fade.complete(controls.sentAudioMs) || outgoing?.isActive != true) {
-                            outgoing?.cancelAndJoin(); outgoing = null; oldControls = null; outgoingDisc = null
+                            outgoing?.cancelAndJoin(); outgoing = null; oldControls = null
                             controls.transitionPartner = null
                             controls.setMixBassGain(1.0)
                             controls.setMixPasses()

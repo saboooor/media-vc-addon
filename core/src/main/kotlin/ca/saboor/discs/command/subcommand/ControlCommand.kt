@@ -62,7 +62,8 @@ class ControlCommand(
     private val screenManager: ScreenManager? by getterOrNull<ScreenManager>()
     private val progressDisplay: JukeboxProgressDisplay? by getterOrNull<JukeboxProgressDisplay>()
     private data class Session(val token: UUID, val block: Block, val controls: PlaybackControls?,
-                               val record: ItemStack, val audioTracks: List<JellyfinClient.AudioTrack> = emptyList(), val visualizerId: Int? = null, val expires: Long = System.currentTimeMillis() + 120_000)
+                               val record: ItemStack, val queue: PlaylistCommand.QueueView?,
+                               val audioTracks: List<JellyfinClient.AudioTrack> = emptyList(), val visualizerId: Int? = null, val expires: Long = System.currentTimeMillis() + 120_000)
     private data class NoteRequest(val block: Block, val left: Boolean? = null, val expires: Long = System.currentTimeMillis() + 120_000)
     private val noteRequests = ConcurrentHashMap<UUID, NoteRequest>()
     private val sessions = ConcurrentHashMap<UUID, Session>()
@@ -139,7 +140,9 @@ class ControlCommand(
         val controls = jukeboxes.controlsByBlock[block]
         val visualizers = visualizer?.instances(block).orEmpty()
         val selectedVisualizer = visualizers.firstOrNull { it.id == selectedVisualizerId } ?: visualizers.firstOrNull()
-        val session = Session(UUID.randomUUID(), block, controls, record, audioTracks = jellyfinAudioTracks.orEmpty(), visualizerId = selectedVisualizer?.id)
+        val session = Session(UUID.randomUUID(), block, controls, record,
+            queue = if (queueMenu) playlists.queueView(block) else null,
+            audioTracks = jellyfinAudioTracks.orEmpty(), visualizerId = selectedVisualizer?.id)
         sessions[player.uniqueId] = session
         val prefix = "/disc control ${session.token} "
         val buttons = mutableListOf<Pair<String, String>>()
@@ -234,7 +237,7 @@ class ControlCommand(
                 else "Place a copper golem statue directly above the jukebox instead of a container to continue with recommended songs after the inserted disc.",
                 NamedTextColor.GRAY
             )
-            val queue = playlists.queueView(block)
+            val queue = session.queue
             if (queue == null) body += Component.text(
                 if (autoplay) "Autoplay prepares the next recommendation during playback."
                 else "No tracks queued.", NamedTextColor.GRAY)
@@ -867,7 +870,11 @@ class ControlCommand(
                     return
                 }
                 val index = arguments[2].takeIf { it.startsWith("queue") }?.removePrefix("queue")?.toIntOrNull() ?: return
-                playlists.jumpToTrack(session.block, index)
+                val item = session.queue?.items?.getOrNull(index) ?: return
+                if (!playlists.jumpToTrack(session.block, item)) {
+                    player.sendMessage(Component.text("That disc is no longer in the queue.", NamedTextColor.YELLOW))
+                    show(player, session.block, queueMenu = true)
+                }
                 return
             }
         }

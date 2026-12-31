@@ -2,11 +2,17 @@ package ca.saboor.discs.command.subcommand
 
 /** Shuffle visits every slot once per pass; peek reserves the same choice for crossfade. */
 class ChestQueueOrder {
-    private val visited = mutableSetOf<Int>()
+    private var visited = mutableSetOf<Int>()
     private data class Choice(val index: Int, val wrapped: Boolean)
     private var reserved: Choice? = null
     private var lastShuffle: Boolean? = null
     fun reset() { visited.clear(); reserved = null }
+    internal fun remap(indices: QueueIndexMap) {
+        visited = indices.remap(visited)
+        reserved = reserved?.let { choice ->
+            indices[choice.index].takeIf { it >= 0 }?.let { choice.copy(index = it) }
+        }
+    }
     fun peek(size: Int, current: Int, loop: Boolean, shuffle: Boolean, removedNext: Int = 0): Int? {
         if (size == 0) return null
         if (lastShuffle != shuffle) { reset(); lastShuffle = shuffle }

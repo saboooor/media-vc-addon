@@ -64,4 +64,30 @@ class DiscLayoutTest {
             assertEquals((-1..53).toSet(), layout.tracks.indices.map(layout::slot).toSet())
         }
     }
+
+    @Test fun `edits after arbitrary swaps match every surviving copy once and keep stationary slots`() {
+        val random = kotlin.random.Random(45)
+        repeat(250) {
+            val before = DiscLayout(0, (0..53).associateWith { random.nextInt(8) })
+            repeat(10) { before.swapped(random.nextInt(before.tracks.size)) }
+            val updated = (0..53).associateWith { slot ->
+                if (random.nextBoolean()) before.tracks[before.atSlot(slot)] else random.nextInt(8)
+            }.filterKeys { random.nextInt(4) > 0 }
+            val after = DiscLayout(before.tracks[before.current], updated, before.cursor)
+            val indices = before.indexMapTo(after)
+            val targets = mutableSetOf<Int>()
+            for (from in before.tracks.indices) {
+                val to = indices[from]
+                val sameSlot = after.atSlot(before.slot(from))
+                if (sameSlot >= 0 && before.tracks[from] == after.tracks[sameSlot]) assertEquals(sameSlot, to)
+                if (to < 0) continue
+                assertTrue(targets.add(to), "Two old discs claimed the same new entry")
+                assertEquals(before.tracks[from], after.tracks[to])
+            }
+            val expected = (0..7).sumOf { disc ->
+                minOf(before.tracks.count { it == disc }, after.tracks.count { it == disc })
+            }
+            assertEquals(expected, targets.size)
+        }
+    }
 }

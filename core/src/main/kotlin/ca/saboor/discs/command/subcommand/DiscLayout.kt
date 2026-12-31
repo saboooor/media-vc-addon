@@ -17,6 +17,10 @@ internal class DiscLayout<T>(record: T?, slots: Map<Int, T>, var cursor: Int = -
     fun matches(slots: Map<Int, T>) = slots.size == locations.count { it >= 0 } &&
         locations.indices.all { locations[it] < 0 || slots[locations[it]] == tracks[it] }
 
+    fun indexMapTo(updated: DiscLayout<T>) = QueueIndexMap(locations, updated.locations) { from, to ->
+        tracks[from] == updated.tracks[to]
+    }
+
     /** Commit only after observing the selected item in the jukebox. */
     fun swapped(index: Int) {
         val source = slot(index)

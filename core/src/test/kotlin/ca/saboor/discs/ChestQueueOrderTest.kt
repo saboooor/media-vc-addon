@@ -1,6 +1,7 @@
 package ca.saboor.discs
 
 import ca.saboor.discs.command.subcommand.ChestQueueOrder
+import ca.saboor.discs.command.subcommand.DiscLayout
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
@@ -54,5 +55,26 @@ class ChestQueueOrderTest {
         order.reset()
         assertEquals(0, order.next(1, -1, false, true))
         assertEquals(1, order.next(3, -1, false, false, removedNext = 1))
+    }
+
+    @Test fun `a hopper insertion adds only the new disc to an almost finished shuffle pass`() {
+        val before = DiscLayout("A", mapOf(1 to "B"))
+        val order = ChestQueueOrder()
+        before.swapped(order.next(2, 0, false, true)!!)
+        val after = DiscLayout("B", mapOf(1 to "A", 3 to "C"), before.cursor)
+        order.remap(before.indexMapTo(after))
+        val next = order.next(3, after.current, false, true)
+        assertEquals(after.atSlot(3), next)
+        assertNull(order.next(3, next!!, false, true))
+    }
+
+    @Test fun `a reserved crossfade follows a moved disc without replaying a visited copy`() {
+        val before = DiscLayout("A", mapOf(2 to "B", 3 to "C"))
+        val order = ChestQueueOrder()
+        val preview = order.peek(3, before.current, false, true)!!
+        val after = DiscLayout("A", mapOf(1 to "D", 2 to "C", 3 to "B"))
+        order.remap(before.indexMapTo(after))
+        val next = order.next(4, after.current, false, true)!!
+        assertEquals(before.tracks[preview], after.tracks[next])
     }
 }
