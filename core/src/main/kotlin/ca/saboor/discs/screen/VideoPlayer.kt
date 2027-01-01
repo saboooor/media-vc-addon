@@ -856,9 +856,10 @@ class VideoPlayer(
         val version: Long,
         val size: CompanionResolution.Size,
         color: Deferred<VideoColorInfo>,
-        val startMs: Long,
+        startMs: Long,
     ) {
         private val renderer = FrameRgb(size.width * size.height * 3, color)
+        private val ramp = if (hasPlaylist) VideoLeadRamp(startMs) else null
 
         suspend fun prepare(raw: VideoDecodeBuffer.Frame): Prepared {
             val time = raw.timestampMs
@@ -867,11 +868,9 @@ class VideoPlayer(
             val viewers = getNearbyPlayers()
             val leads = viewers.filter(::canSendRgb).associateWith { CompanionScreens.lead(anchor, it, sync) }
             val lead = leads.values.maxOrNull() ?: 0
+            val targetLead = ramp?.advance(time, lead) ?: lead.toLong()
             if (lead == 0) return normalFrame
 
-            // Build the lead gradually. Submitting a full buffer as soon as the
-            // audio clock appears would overwrite the encoder's first pictures.
-            val targetLead = if (hasPlaylist) minOf(lead.toLong(), (time - startMs).coerceAtLeast(0) / 2) else lead.toLong()
             // Buffered clients share one encode. Each times presentation against its own audio.
             while (generation.get() == version) {
                 awaitResume()
