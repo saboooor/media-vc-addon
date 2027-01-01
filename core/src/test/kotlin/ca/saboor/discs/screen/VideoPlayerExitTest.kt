@@ -44,6 +44,45 @@ exit 1
         Unit
     }
 
+    @Test fun `failed playlist falls back at the audio position and recovers when MKV truncates`(@TempDir folder: Path) = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
+        val calls = folder.resolve("calls").toFile()
+        val ffmpeg = folder.resolve("decoder").toFile()
+        // Fail HLS, end the MKV after one second, then finish on HLS.
+        ffmpeg.writeText("""#!/bin/sh
+echo "${'$'}*" >> '${calls.path}'
+case $(wc -l < '${calls.path}') in
+  2) pts=1 ;;
+  3) pts=3 ;;
+  *) exit 1 ;;
+esac
+echo "showinfo s:2x2 pts_time:${'$'}pts" >&2
+head -c 24 /dev/zero
+""")
+        assertTrue(ffmpeg.setExecutable(true))
+        val positions = mutableListOf<Long>()
+        val done = CompletableDeferred<Unit>()
+        val screen = Screen("test", "empty", "NORTH", 1, 1, emptyList(), listOf(listOf(27)))
+        val player = VideoPlayer(screen, "http://example.invalid/main.m3u8?segmentContainer=ts",
+            ffmpegPath = ffmpeg.path, coroutineScope = this, durationMs = 99_121L,
+            sourceUrlForSeek = { positions.add(it); "http://example.invalid/stream.mkv" },
+            onCompletion = { done.complete(Unit) })
+        try {
+            player.start(95_121L)
+            withTimeout(5000) { done.await() }
+            assertEquals(listOf(95_121L), positions)
+            val commands = calls.readLines()
+            assertEquals(3, commands.size)
+            assertFalse(commands.first().contains("-ss "))
+            assertTrue(commands.first().contains("trim=start=2121ms,setpts=PTS-STARTPTS,"))
+            assertTrue(commands.first().contains("-t 4000ms "))
+            assertFalse(commands[1].contains("-ss "))
+            assertFalse(commands[1].contains("-t "))
+            assertFalse(commands[1].contains("trim="))
+            assertTrue(commands.last().contains("trim=start=121ms,setpts=PTS-STARTPTS,"))
+        } finally { player.stop() }
+    }
+
     @Test fun `truncated movie stream is recovered but real endings remain finished`() {
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 49_299))
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 0))

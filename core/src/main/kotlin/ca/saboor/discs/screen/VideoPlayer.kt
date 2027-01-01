@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.jellyfin.JellyfinClient
 import ca.saboor.discs.utils.cleanPlaybackDetail
 import ca.saboor.discs.utils.PlayerAudience
 import com.github.retrooper.packetevents.PacketEvents
@@ -210,6 +211,12 @@ class VideoPlayer(
         if (isPaused) paused.first { !it }
     }
 
+    // A capped Jellyfin source offers a full VOD playlist plus a position-specific
+    // MKV fallback. A temporary playlist failure must not pin a movie to a broken MKV.
+    private val hasPlaylist = sourceUrlForSeek != null && sourceUrl.substringBefore('?').endsWith(".m3u8", true)
+
+    private var preferPlaylist = hasPlaylist
+
     private fun restartPlayback(positionMs: Long) {
         val version = generation.incrementAndGet()
         val ticket = preroll?.ticket()
@@ -232,6 +239,7 @@ class VideoPlayer(
                 } catch (e: ResyncPlayback) {
                     resumePositionMs = e.positionMs
                 } catch (e: StalledPlayback) {
+                    if (e.decodedDurationMs > 0) preferPlaylist = hasPlaylist
                     resumePositionMs = playbackPositionMs?.invoke()?.coerceAtLeast(0) ?: e.positionMs
                     if (!recovery.allow(e.decodedDurationMs)) {
                         logger.error("Video for screen '${screen.name}' repeatedly failed to advance; stopping playback")
@@ -251,8 +259,6 @@ class VideoPlayer(
         }
 
         val isImage = sourceUrl == fallbackImageUrl || isImageUrl(sourceUrl)
-
-        logger.info("Screen '${screen.name}' playback check: source='${describeSource(sourceUrl)}', isImage=$isImage, hasFfmpeg=$hasFfmpeg, ffmpegPath='$ffmpegPath'")
 
         if (isImage || !hasFfmpeg) {
             if (ticket != null) preroll?.ready(ticket)
@@ -285,7 +291,12 @@ class VideoPlayer(
         val activeVideoSize = if (usingHighResolution) videoSize else mapVideoSize
 
         val effectiveStartMs = maxOf(startPositionMs, playbackPositionMs?.invoke() ?: 0L)
-        val activeSourceUrl = sourceUrlForSeek?.invoke(effectiveStartMs) ?: sourceUrl
+        val activeSourceUrl = if (preferPlaylist) sourceUrl else sourceUrlForSeek?.invoke(effectiveStartMs) ?: sourceUrl
+        logger.info("Screen '${screen.name}' playback check: source='${describeSource(activeSourceUrl)}', start=${effectiveStartMs}ms")
+        // FFmpeg 6 probes segment zero before an HLS input seek and can report
+        // timestamps several seconds ahead. Open at the target segment instead.
+        val segmentMs = JellyfinClient.VIDEO_SEGMENT_SECONDS * 1000L
+        val playlistStartMs = if (preferPlaylist) effectiveStartMs else 0L
         // MP4 metadata can live after the media data, including on initial playback.
         // Keep every network input seekable so FFmpeg can probe the end and return
         // to the first packet without buffering the entire original-quality file.
@@ -293,7 +304,8 @@ class VideoPlayer(
             activeSourceUrl,
             chooseUserAgent(activeSourceUrl),
             sourceAuthorization,
-            sourceHeaders
+            sourceHeaders,
+            skipSegments = (playlistStartMs / segmentMs).toInt()
         ) else null
 
         val outputSizeReady = CompletableDeferred<CompanionResolution.Size>()
@@ -312,7 +324,7 @@ class VideoPlayer(
         }
         if (seekProxy != null) {
             command.addAll(proxiedInputOptions())
-            if (activeSourceUrl.contains(".m3u8", ignoreCase = true)) {
+            if (!preferPlaylist && activeSourceUrl.contains(".m3u8", ignoreCase = true)) {
                 command.addAll(listOf("-allowed_extensions", "ALL"))
             }
         }
@@ -320,13 +332,18 @@ class VideoPlayer(
         command.addAll(decoderInputOptions())
         command.add("-i")
         command.add(seekProxy?.url ?: activeSourceUrl)
+        // Jellyfin can repeat the last GOP for a partial final segment. Never
+        // queue frames past the end of the audio clock.
+        if (preferPlaylist && durationMs > effectiveStartMs) {
+            command.addAll(listOf("-t", "${durationMs - effectiveStartMs}ms"))
+        }
         command.addAll(listOf("-map", "0:v:0", "-an", "-sn", "-dn"))
         command.addAll(listOf("-sws_flags", "fast_bilinear"))
         command.add("-vf")
         // Drop surplus source frames before scaling and padding.
         val audioClock = playbackPositionMs
         val frameTimes = Channel<Long>(Channel.UNLIMITED)
-        val filter = videoFilter(fps, activeVideoSize.width, activeVideoSize.height)
+        val filter = videoFilter(fps, activeVideoSize.width, activeVideoSize.height, playlistStartMs % segmentMs)
         // With linked audio, pace by decoded frame timestamps rather than a second wall clock.
         command.add((if (audioClock != null) filter.removeSuffix(",realtime") else filter) + ",showinfo=checksum=0")
         // Raw RGB needs no frame-threaded encoder queue; flush each frame to the renderer.
@@ -418,7 +435,7 @@ class VideoPlayer(
                     val intentionallyWaiting = isPaused || waitingForPresentation.get()
                     if (readMonitor.isStalled(System.nanoTime(), intentionallyWaiting) &&
                         stalled.compareAndSet(false, true)) {
-                        val details = ffmpegDiagnostics(stderrLines, sourceUrl)
+                        val details = ffmpegDiagnostics(stderrLines, activeSourceUrl)
                         logger.warn("No video frame received for ${readMonitor.timeoutSeconds} seconds on screen '${screen.name}' " +
                             "(FFmpeg alive=${proc.isAlive}, position=${effectiveStartMs + outputPositionUs.get() / 1000}ms). " +
                             "Restarting decoder. Recent FFmpeg output:\n$details")
@@ -566,9 +583,10 @@ class VideoPlayer(
             }
 
             currentCoroutineContext().ensureActive()
+            if (preferPlaylist && framesRendered == 0L) throw StalledPlayback(effectiveStartMs, "playlist produced no video")
             if (!stopped.get() && isNetworkStream && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
                 withTimeoutOrNull(2000L) { stderrJob.join() }
-                val details = ffmpegDiagnostics(stderrLines, sourceUrl)
+                val details = ffmpegDiagnostics(stderrLines, activeSourceUrl)
                 val exit = if (!proc.isAlive) runCatching { proc.exitValue() }.getOrNull() else null
                 logger.warn("Video stream ended early on screen '${screen.name}' at ${lastFrameTimestampMs}ms " +
                     "of ${durationMs}ms (FFmpeg exit=$exit). Reopening at the audio position. Recent FFmpeg output:\n$details")
@@ -591,7 +609,7 @@ class VideoPlayer(
                 } catch (_: Exception) {
                     -1
                 }
-                val err = ffmpegDiagnostics(stderrLines, sourceUrl)
+                val err = ffmpegDiagnostics(stderrLines, activeSourceUrl)
                 if (fallbackImageUrl != null) {
                     logger.warn("FFmpeg failed to produce video frames for screen '${screen.name}' (exit code: $exitCode). Stderr:\n$err\nFalling back to track artwork/thumbnail.")
                     artworkFallback = fallbackImageUrl
@@ -603,9 +621,17 @@ class VideoPlayer(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (e is ResyncPlayback) throw e
+            if (!currentCoroutineContext().isActive || stopped.get()) return
+            if (preferPlaylist && proc != null && framesRendered == 0L && e is IOException) {
+                preferPlaylist = false
+                val exit = runCatching { proc.exitValue() }.getOrNull()
+                val details = ffmpegDiagnostics(stderrLines.toList().takeLast(8), activeSourceUrl)
+                logger.warn("Jellyfin playlist failed on screen '${screen.name}' at ${effectiveStartMs}ms " +
+                    "(FFmpeg exit=$exit, ${cleanPlaybackDetail(e.message.orEmpty())}). Falling back to progressive video.\n$details")
+                throw ResyncPlayback(effectiveStartMs)
+            }
             if (e is StalledPlayback) throw StalledPlayback(e.positionMs, e.message ?: "video interrupted",
                 maxOf(e.decodedDurationMs, lastFrameTimestampMs - effectiveStartMs))
-            if (!currentCoroutineContext().isActive || stopped.get()) return
             if (stalled.get()) throw StalledPlayback(lastFrameTimestampMs,
                 decodedDurationMs = (lastFrameTimestampMs - effectiveStartMs).coerceAtLeast(0))
             if (proc == null && e is IOException) {
@@ -635,7 +661,7 @@ class VideoPlayer(
                 if (p.isAlive) p.destroyForcibly()
                 if (!stalled.get() && shouldReportExit(exit, !currentCoroutineContext().isActive, stopped.get()) &&
                     framesRendered > 0L && stderrLines.isNotEmpty()) {
-                    val details = ffmpegDiagnostics(stderrLines, sourceUrl)
+                    val details = ffmpegDiagnostics(stderrLines, activeSourceUrl)
                     logger.warn("FFmpeg exited with code $exit for screen '${screen.name}'. Log:\n$details")
                 }
             }
@@ -1116,10 +1142,11 @@ class VideoPlayer(
         internal fun rawVideoOutputOptions(): List<String> =
             listOf("-fps_mode", "passthrough", "-threads:v", "1", "-flush_packets", "1")
 
-        internal fun videoFilter(fps: Int, width: Int, height: Int): String {
+        internal fun videoFilter(fps: Int, width: Int, height: Int, trimMs: Long = 0): String {
+            val trim = if (trimMs > 0) "trim=start=${trimMs}ms,setpts=PTS-STARTPTS," else ""
             val scale = "scale='min(iw,$width)':'min(ih,$height)':force_original_aspect_ratio=decrease,"
             val pad = "pad=w='max(iw,ceil(ih*$width/$height))':h='max(ih,ceil(iw*$height/$width))':x=(ow-iw)/2:y=(oh-ih)/2:color=black"
-            return "fps='if(gt(source_fps,0),min(source_fps,$fps),$fps)',$scale$pad,realtime"
+            return trim + "fps='if(gt(source_fps,0),min(source_fps,$fps),$fps)',$scale$pad,realtime"
         }
 
         internal fun streamEndedEarly(durationMs: Long, positionMs: Long): Boolean =
