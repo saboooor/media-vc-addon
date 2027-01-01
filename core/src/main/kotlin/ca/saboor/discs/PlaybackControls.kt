@@ -107,11 +107,13 @@ class PlaybackControls(
         transitionPartner?.applyFilterConfig(config)
     }
 
+    internal val usesTimescale get() = autoMixAnalysis || mixTempoFactor != 1.0 || filterConfig.tempo != 1.0 ||
+        filterConfig.speed != 1.0 || filterConfig.pitchSemitones != 0.0
+
     private fun updateFilter(player: AudioPlayer) {
         val channel = channels[player]
         player.setFilterFactory(AudioFilterChain.buildFactory(filterConfig, channel, onSeek = { spectrum.reset() },
-            timescale = if (autoMixAnalysis || mixTempoFactor != 1.0 || filterConfig.tempo != 1.0 ||
-                filterConfig.speed != 1.0 || filterConfig.pitchSemitones != 0.0) ({ ca.saboor.discs.audio.TimescaleParameters(
+            timescale = if (usesTimescale) ({ ca.saboor.discs.audio.TimescaleParameters(
                 filterConfig.tempo * mixTempoFactor, filterConfig.pitchSemitones, filterConfig.speed) }) else null, onTimescaleOutput = timescaleClock::decoded,
             mixBass = if (autoMixAnalysis) ({ mixBassGain }) else null,
             mixLowPass = if (autoMixAnalysis) ({ mixLowPassHz }) else null,
