@@ -6,8 +6,10 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -18,6 +20,65 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.Audio
 
 class JellyfinAudioSourceManagerTest {
     @TempDir lateinit var folder: Path
+
+    private fun wav(bytes: Int) = ByteBuffer.allocate(44 + bytes).order(ByteOrder.LITTLE_ENDIAN).apply {
+        put("RIFF".toByteArray()); putInt(36 + bytes); put("WAVEfmt ".toByteArray()); putInt(16)
+        putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
+        put("data".toByteArray()); putInt(bytes)
+    }.array()
+
+    @Test fun `a stalled movie reopens by timestamp without requesting byte ranges`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val threads = Executors.newCachedThreadPool()
+        server.executor = threads
+        val release = CountDownLatch(1)
+        val resumed = CountDownLatch(1)
+        val requests = AtomicInteger()
+        val range = AtomicReference<String?>()
+        val wav = wav(8 * 16_000)
+        server.createContext("/Audio/") { exchange ->
+            val position = exchange.requestURI.rawQuery.substringAfter("startTimeTicks=").substringBefore('&').toLong()
+            exchange.requestHeaders.getFirst("Range")?.let { range.set(it) }
+            val playback = requests.incrementAndGet() == 2 // First request probes the container.
+            exchange.responseHeaders.set("Content-Type", "audio/wav")
+            exchange.sendResponseHeaders(200, wav.size.toLong())
+            exchange.responseBody.use { out ->
+                if (playback) {
+                    out.write(wav, 0, 44 + 2 * 16_000)
+                    out.flush()
+                    release.await(10, TimeUnit.SECONDS)
+                } else {
+                    if (position in 1..20_000_000L) resumed.countDown()
+                    out.write(wav)
+                }
+            }
+        }
+        server.start()
+        val manager = DefaultAudioPlayerManager()
+        val player = manager.createPlayer()
+        val library = JellyfinLibrary(folder.resolve("movie.json"))
+        val source = JellyfinAudioSourceManager(library)
+        try {
+            val session = JellyfinClient.Session("http://127.0.0.1:${server.address.port}/",
+                "0123456789abcdef0123456789abcdef", "token", "device")
+            val connection = library.connect(UUID.randomUUID(), session)
+            val ref = library.grant(connection, JellyfinClient.Media(
+                "abcdef0123456789abcdef0123456789", "Movie", "", "", 8_000, "Movie"))
+            val track = source.loadItem(manager, AudioReference(ref, null)) as AudioTrack
+            player.setFrameBufferDuration(JellyfinTranscodedTrack.BUFFER_MS)
+            player.playTrack(track.makeClone())
+            assertTrue(resumed.await(6, TimeUnit.SECONDS))
+            assertNull(range.get())
+        } finally {
+            release.countDown()
+            player.destroy()
+            source.shutdown()
+            manager.shutdown()
+            server.stop(0)
+            threads.shutdownNow()
+        }
+    }
+
     @Test fun `registered disc tolerates slow stream startup and keeps authentication out of URLs`() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val serverExecutor = Executors.newCachedThreadPool()
@@ -25,11 +86,7 @@ class JellyfinAudioSourceManagerTest {
         val authorization = AtomicReference<String?>()
         val requestedPath = AtomicReference<String?>()
         val rejectedSeek = AtomicReference<String?>()
-        val wav = ByteBuffer.allocate(44 + 16000).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray()); putInt(36 + 16000); put("WAVEfmt ".toByteArray()); putInt(16)
-            putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
-            put("data".toByteArray()); putInt(16000)
-        }.array()
+        val wav = wav(16_000)
         server.createContext("/jellyfin/Audio/") { exchange ->
             // Exceed LavaPlayer's default three-second socket timeout.
             if (requestedPath.get() == null) Thread.sleep(3_500)

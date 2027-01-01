@@ -141,6 +141,16 @@ class JellyfinTranscodedTrackTest {
         assertEquals(listOf(200L, 400L, 600L), resumed)
     }
 
+    @Test fun `a stalled movie header can restart at the same timestamp within the retry budget`() {
+        val resumed = mutableListOf<Long>()
+        val track = JellyfinTranscodedTrack(Response(0, InterruptedMovieStream()), 10_000, { at ->
+            resumed.add(at)
+            Response(500)
+        })
+        assertEquals((0L until 10_000L step 20).toList(), play(track))
+        assertEquals(listOf(0L), resumed)
+    }
+
     @Test fun `startup and decoder errors are not treated as interruptions`() {
         for (response in listOf(Response(0, EOFException()), Response(10, IllegalArgumentException()))) {
             var resumed = false

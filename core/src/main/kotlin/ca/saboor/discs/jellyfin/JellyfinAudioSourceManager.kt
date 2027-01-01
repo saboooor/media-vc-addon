@@ -2,19 +2,26 @@ package ca.saboor.discs.jellyfin
 
 import java.io.DataInput
 import java.io.DataOutput
+import java.io.InputStream
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.util.UUID
-import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 import java.util.concurrent.ConcurrentHashMap
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.container.MediaContainer
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.container.MediaContainerRegistry
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.source.AudioSourceManager
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.source.http.HttpAudioSourceManager
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.source.http.HttpAudioTrack
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.FriendlyException
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.io.HttpInterface
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.io.PersistentHttpStream
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.*
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
+import su.plo.voice.lavaplayer.libs.org.apache.http.HttpResponse
 import su.plo.voice.lavaplayer.libs.org.apache.http.client.config.RequestConfig
+import su.plo.voice.lavaplayer.libs.org.apache.http.client.methods.HttpGet
 import su.plo.voice.lavaplayer.libs.org.apache.http.message.BasicHeader
 
 class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
@@ -41,21 +48,49 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
             if (users == 0) source.shutdown()
         }
 
-        fun load(manager: AudioPlayerManager, url: String, label: String): InternalAudioTrack = use {
+        fun load(manager: AudioPlayerManager, url: String, label: String,
+                 resumable: Boolean = false): InternalAudioTrack = use {
             val track = source.loadItem(manager, AudioReference(url, label)) as? InternalAudioTrack
                 ?: throw JellyfinException("Jellyfin did not return a supported audio file.")
-            ManagedTrack(track, this)
+            ManagedTrack(track, this, resumable)
         }
     }
 
     // A prepared or discarded clone owns no resource. Actual decoding pins the backend.
-    private class ManagedTrack(val track: InternalAudioTrack, val backend: Backend) : DelegatedAudioTrack(track.info) {
+    private class ManagedTrack(
+        val track: InternalAudioTrack, val backend: Backend, val resumable: Boolean
+    ) : DelegatedAudioTrack(track.info) {
         override fun getSourceManager() = track.sourceManager
         override fun isSeekable() = track.isSeekable
         override fun getDuration() = track.duration
-        override fun makeShallowClone() = ManagedTrack(track.makeClone() as InternalAudioTrack, backend)
-        override fun process(executor: LocalAudioTrackExecutor) = backend.use { processDelegate(track, executor) }
+        override fun makeShallowClone() = ManagedTrack(track.makeClone() as InternalAudioTrack, backend, resumable)
+        override fun process(executor: LocalAudioTrackExecutor) = backend.use {
+            if (!resumable || track !is HttpAudioTrack) return@use processDelegate(track, executor)
+            backend.source.httpInterface.use { http ->
+                MovieStream(http, URI(info.identifier)).use { input ->
+                    val audio = track.containerTrackFactory.createTrack(info, input)
+                    processDelegate(audio as InternalAudioTrack, executor)
+                }
+            }
+        }
     }
+
+    // The normal probe and response headers can take up to a minute to start a transcode.
+    // Once streaming, leave enough queued audio to reopen an idle response.
+    private class MovieStream(http: HttpInterface, uri: URI) : PersistentHttpStream(http, uri, Long.MAX_VALUE) {
+        override fun createContentInputStream(response: HttpResponse): InputStream {
+            httpInterface.context.connection?.socketTimeout = JellyfinTranscodedTrack.BUFFER_MS / 4
+            return super.createContentInputStream(response)
+        }
+
+        override fun getConnectRequest(): HttpGet {
+            // A byte range can replay the beginning of a progressive transcode.
+            // Restart at the next audio timestamp through JellyfinTranscodedTrack.
+            if (position > 0) throw InterruptedMovieStream()
+            return super.getConnectRequest()
+        }
+    }
+
     private val client = JellyfinClient()
     private val backends = ConcurrentHashMap<UUID, Backend>()
     private val retirement = library.onRetire { old ->
@@ -135,7 +170,7 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
         fun load(preferred: Boolean): InternalAudioTrack {
             val url = if (track == null) client.movieAudioUrl(connection.session, grant.mediaId, position, opus = preferred)
                 else client.selectedAudioStreamUrl(connection.session, grant.mediaId, track, position, limitVideo = preferred)
-            return backend.load(manager, url, grant.label)
+            return backend.load(manager, url, grant.label, resumable = grant.durationMs > 0)
         }
         if (track != null && connection.videoMaxHeight == 0) return load(preferred = false)
         return try {

@@ -3,6 +3,7 @@ package ca.saboor.discs.jellyfin
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.PlaybackRecoveryPolicy
 import java.io.EOFException
+import java.io.IOException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrack
@@ -80,20 +81,24 @@ internal class JellyfinTranscodedTrack(
                 }
                 try {
                     processDelegate(source, PartExecutor(source, executor, audio))
+                    if (audio.nextMs == offset) break
                 } catch (change: LanguageChange) {
                     language = change.language
                     source = change.track
                     offset = audio.nextMs
                     continue
                 } catch (e: Exception) {
-                    if (audio.nextMs == offset || Thread.currentThread().isInterrupted ||
-                        generateSequence<Throwable>(e) { it.cause }.none {
-                            it is EOFException || it is SocketException || it is SocketTimeoutException
-                        }) throw e
+                    if (Thread.currentThread().isInterrupted) throw e
+                    val started = audio.nextMs > offset
+                    val interrupted = generateSequence<Throwable>(e) { it.cause }.any {
+                        it is InterruptedMovieStream || started &&
+                            (it is EOFException || it is SocketException || it is SocketTimeoutException)
+                    }
+                    if (!interrupted) throw e
                 }
                 if (Thread.interrupted()) throw InterruptedException()
                 val next = position(audio.nextMs)
-                if (!PlaybackRecoveryPolicy.endedEarly(durationMs, next) || audio.nextMs == offset) break
+                if (!PlaybackRecoveryPolicy.endedEarly(durationMs, next)) break
                 check(recovery.allow(audio.nextMs - offset)) { "Jellyfin audio repeatedly ended before the movie" }
                 logger.warn("Jellyfin audio ended early, resuming at ${next}ms (attempt ${recovery.attempts}/3)")
                 language = selectedAudioTrack
@@ -108,11 +113,14 @@ internal class JellyfinTranscodedTrack(
             deferred || selectedAudioTrack != null, audioTracks, reloadAudio, selectedAudioTrack)
 
     companion object {
-        // A cold language transcode can take just over two seconds to probe and reopen.
-        const val BUFFER_MS = 2500
+        // Allow for an idle socket and a cold transcode, which can take over three seconds.
+        const val BUFFER_MS = 5000
         private val logger = org.slf4j.LoggerFactory.getLogger(JellyfinTranscodedTrack::class.java)
     }
 }
+
+// Keep network interruptions distinct from invalid container headers, even before the first frame.
+internal class InterruptedMovieStream : IOException("Interrupted Jellyfin movie audio")
 
 // Reuse the player's queue. The first Opus frame can be stamped at its end.
 // Anchor each response to the next queued timestamp, keeping relative timing.
