@@ -34,6 +34,19 @@ data class AdaptiveSync(val enabled: Boolean, val initialMs: Int, val minMs: Int
     val initial = initialMs.coerceIn(minimum, maximum)
 }
 
+/** Build lead over successive frames. A sudden increase would submit a burst
+ * to the encoder and overwrite pictures even after startup. */
+internal class VideoLeadRamp(private var previousMs: Long) {
+    private var leadMs = 0L
+
+    fun advance(timeMs: Long, requestedMs: Int): Long {
+        val elapsed = (timeMs - previousMs).coerceAtLeast(0)
+        previousMs = timeMs
+        leadMs = minOf(requestedMs.toLong(), leadMs + elapsed / 2)
+        return leadMs
+    }
+}
+
 /** Each viewer reports the lower tenth percentile of time left before presentation. */
 internal class ViewerLead(private val config: AdaptiveSync) {
     @Volatile var lead = config.initial

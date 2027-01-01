@@ -51,6 +51,20 @@ class AdaptiveSyncTest {
         assertFalse(gate.waiting(4 * second))
     }
 
+    @Test fun `later lead increases ramp like startup and a returning viewer starts fresh`() {
+        val ramp = VideoLeadRamp(60_000)
+        assertEquals(0L, ramp.advance(60_000, 200))
+        assertEquals(21L, ramp.advance(60_042, 200))
+        assertEquals(200L, ramp.advance(62_000, 200))
+        viewer.report(-50, false, second)
+        assertEquals(221L, ramp.advance(62_042, viewer.lead))
+        assertEquals(221L, ramp.advance(62_042, viewer.lead))
+        assertEquals(300L, ramp.advance(62_215, viewer.lead))
+        assertEquals(100L, ramp.advance(62_256, 100))
+        assertEquals(0L, ramp.advance(62_298, 0))
+        assertEquals(21L, ramp.advance(62_340, 200))
+    }
+
     @Test fun `late reports grow quickly and repeated early ones shrink slowly`() {
         viewer.report(-100, false, 0)
         assertEquals(300, viewer.lead)
