@@ -85,11 +85,14 @@ class TimescaleFilterTest {
     @Test fun `media clock follows produced rates and resets on seek`() {
         val clock = TimescaleClock()
         clock.decoded(960, 1.25); clock.decoded(960, 0.8)
+        assertEquals(1041L, clock.decodedEnd(1040))
         assertEquals(1000L, clock.sent(1000))
         assertEquals(1025L, clock.sent(1020))
+        assertEquals(1041L, clock.decodedEnd(1040))
         assertEquals(1041L, clock.sent(1040))
         clock.reset(60_000)
         clock.decoded(960, 1.0)
+        assertEquals(60_020L, clock.decodedEnd(60_020))
         assertEquals(60_000L, clock.sent(60_000))
         assertEquals(60_020L, clock.sent(60_020))
     }

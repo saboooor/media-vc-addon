@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.PlaybackRecoveryPolicy
 import ca.saboor.discs.jellyfin.JellyfinClient
 import ca.saboor.discs.utils.cleanPlaybackDetail
 import ca.saboor.discs.utils.PlayerAudience
@@ -232,7 +233,7 @@ class VideoPlayer(
             if (adaptive) CompanionScreens.resetTiming(anchor)
             isCurrentlyImage = false
             var resumePositionMs = positionMs.coerceAtLeast(0)
-            val recovery = VideoRecoveryPolicy()
+            val recovery = PlaybackRecoveryPolicy()
             var prime = primePaused
             while (currentCoroutineContext().isActive && !stopped.get()) {
                 try {
@@ -617,7 +618,7 @@ class VideoPlayer(
 
             currentCoroutineContext().ensureActive()
             if (preferPlaylist && framesRendered == 0L) throw StalledPlayback(effectiveStartMs, "playlist produced no video")
-            if (!stopped.get() && isNetworkStream && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
+            if (!stopped.get() && isNetworkStream && PlaybackRecoveryPolicy.endedEarly(durationMs, lastFrameTimestampMs)) {
                 withTimeoutOrNull(2000L) { stderrJob.join() }
                 val details = ffmpegDiagnostics(stderrLines, activeSourceUrl)
                 val exit = if (!proc.isAlive) runCatching { proc.exitValue() }.getOrNull() else null
@@ -673,7 +674,7 @@ class VideoPlayer(
                     logger.warn("FFmpeg failed to execute: ${cleanPlaybackDetail(e.message.orEmpty())}. Video streaming is disabled; displaying track artwork/thumbnail instead.")
                 }
                 artworkFallback = fallbackImageUrl
-            } else if (isNetworkStream && e is IOException && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
+            } else if (isNetworkStream && e is IOException && PlaybackRecoveryPolicy.endedEarly(durationMs, lastFrameTimestampMs)) {
                 logger.warn("Video input interrupted on screen '${screen.name}' at ${lastFrameTimestampMs}ms; reopening stream (${e.javaClass.simpleName})")
                 throw StalledPlayback(lastFrameTimestampMs, "video input interrupted",
                     (lastFrameTimestampMs - effectiveStartMs).coerceAtLeast(0))
@@ -1204,9 +1205,6 @@ class VideoPlayer(
             val pad = "pad=w='max(iw,ceil(ih*$width/$height))':h='max(ih,ceil(iw*$height/$width))':x=(ow-iw)/2:y=(oh-ih)/2:color=black"
             return trim + "fps='if(gt(source_fps,0),min(source_fps,$fps),$fps)',$scale$pad,realtime"
         }
-
-        internal fun streamEndedEarly(durationMs: Long, positionMs: Long): Boolean =
-            durationMs > 0 && positionMs < durationMs - 2_000L
 
         internal fun shouldReportExit(exit: Int?, cancelled: Boolean, stopped: Boolean): Boolean =
             exit != null && exit != 0 && !cancelled && !stopped

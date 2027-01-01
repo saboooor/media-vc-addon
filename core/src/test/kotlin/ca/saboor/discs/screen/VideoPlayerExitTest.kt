@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.PlaybackRecoveryPolicy
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -189,15 +190,15 @@ head -c 24 /dev/zero
     }
 
     @Test fun `truncated movie stream is recovered but real endings remain finished`() {
-        assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 49_299))
-        assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 0))
-        assertFalse(VideoPlayer.streamEndedEarly(6_420_000, 6_419_000))
-        assertFalse(VideoPlayer.streamEndedEarly(6_420_000, 6_420_000))
-        assertFalse(VideoPlayer.streamEndedEarly(0, 49_299))
+        assertTrue(PlaybackRecoveryPolicy.endedEarly(6_420_000, 49_299))
+        assertTrue(PlaybackRecoveryPolicy.endedEarly(6_420_000, 0))
+        assertFalse(PlaybackRecoveryPolicy.endedEarly(6_420_000, 6_419_000))
+        assertFalse(PlaybackRecoveryPolicy.endedEarly(6_420_000, 6_420_000))
+        assertFalse(PlaybackRecoveryPolicy.endedEarly(0, 49_299))
     }
 
     @Test fun `repeated failures without progress stop after three retries`() {
-        val recovery = VideoRecoveryPolicy()
+        val recovery = PlaybackRecoveryPolicy()
         assertTrue(recovery.allow(0))
         assertTrue(recovery.allow(1_000))
         assertTrue(recovery.allow(2_000))
@@ -205,7 +206,7 @@ head -c 24 /dev/zero
     }
 
     @Test fun `long movies can recover later interruptions after making progress`() {
-        val recovery = VideoRecoveryPolicy()
+        val recovery = PlaybackRecoveryPolicy()
         repeat(120) {
             assertTrue(recovery.allow(50_000))
             assertEquals(1, recovery.attempts)

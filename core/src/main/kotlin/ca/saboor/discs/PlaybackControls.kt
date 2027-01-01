@@ -30,6 +30,8 @@ class PlaybackControls(
     }
     val spectrum = SpectrumAnalyzer()
     private val timescaleClock = ca.saboor.discs.audio.TimescaleClock()
+    internal fun decodedEndMs(rawEndMs: Long) = timescaleClock.decodedEnd(rawEndMs)
+
     @Volatile var mixTempoFactor = 1.0
         private set
     fun setMixTempoFactor(value: Double) {

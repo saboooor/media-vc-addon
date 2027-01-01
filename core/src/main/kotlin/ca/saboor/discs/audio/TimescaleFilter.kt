@@ -83,10 +83,16 @@ class TimescaleClock(private val sampleRate: Int = 48_000) {
     private val segments = ArrayDeque<Segment>()
     private var position: Double? = null
     private var mapped = false
+    private var decodedOffsetMs = 0.0
+
+    // The decoder can be seconds ahead of the sender when a transcode ends.
+    @Synchronized internal fun decodedEnd(rawEndMs: Long) = rawEndMs + kotlin.math.round(decodedOffsetMs).toLong()
+
     @Synchronized fun decoded(samples: Int, rate: Double) {
         require(samples >= 0 && rate.isFinite() && rate > 0)
         if (samples == 0) return
         mapped = true
+        decodedOffsetMs += samples * 1000.0 * (rate - 1.0) / sampleRate
         if (segments.lastOrNull()?.rate == rate) segments.last().samples += samples
         else segments.addLast(Segment(samples, rate))
     }
@@ -104,5 +110,10 @@ class TimescaleClock(private val sampleRate: Int = 48_000) {
         }
         return start
     }
-    @Synchronized fun reset(positionMs: Long? = null) { segments.clear(); position = positionMs?.toDouble(); mapped = false }
+    @Synchronized fun reset(positionMs: Long? = null) {
+        segments.clear()
+        position = positionMs?.toDouble()
+        mapped = false
+        decodedOffsetMs = 0.0
+    }
 }

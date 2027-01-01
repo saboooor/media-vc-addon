@@ -8,6 +8,7 @@ import ca.saboor.discs.audio.QualityYoutubeSourceManager
 import ca.saboor.discs.audio.StereoPcmFrameEncoder
 import ca.saboor.discs.jellyfin.JellyfinAudioSourceManager
 import ca.saboor.discs.jellyfin.JellyfinLibrary
+import ca.saboor.discs.jellyfin.JellyfinTranscodedTrack
 import ca.saboor.discs.svc.VoiceChatOutput.Channel as AudioChannel
 import java.io.File
 import java.net.URI
@@ -231,7 +232,8 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
         pcmChannel: Int? = null,
     ): AudioPlayer {
         val player = manager.createPlayer()
-        player.setFrameBufferDuration(500)
+        // Allow a Jellyfin audio transcode to reopen while queued voice frames play.
+        player.setFrameBufferDuration(if (track is JellyfinTranscodedTrack) 2000 else 500)
         player.addListener(object : AudioEventAdapter() {
             override fun onTrackException(player: AudioPlayer, track: AudioTrack, exception: FriendlyException) {
                 controls?.fail(PlaybackFailure.message(exception, "Audio stream failed"))

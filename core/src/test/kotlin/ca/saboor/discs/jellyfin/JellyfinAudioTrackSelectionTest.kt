@@ -8,7 +8,9 @@ import java.nio.ByteOrder
 import java.nio.file.Path
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -56,6 +58,7 @@ class JellyfinAudioTrackSelectionTest {
         val id = "0123456789abcdef0123456789abcdef"
         val paths = ConcurrentLinkedQueue<String>()
         val headers = ConcurrentLinkedQueue<String>()
+        val finishMovie = CountDownLatch(1)
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val executor = Executors.newCachedThreadPool()
         server.executor = executor
@@ -84,8 +87,17 @@ class JellyfinAudioTrackSelectionTest {
                 isVideoMkv -> "video/x-matroska"
                 else -> "audio/wav"
             })
-            exchange.sendResponseHeaders(200, bytes.size.toLong())
-            exchange.responseBody.use { it.write(bytes) }; exchange.close()
+            exchange.sendResponseHeaders(200, if (isVideoMkv) 0 else bytes.size.toLong())
+            exchange.responseBody.use {
+                it.write(bytes)
+                if (isVideoMkv) {
+                    // This short sample represents a paused two-minute transcode.
+                    // Keep the response open so it does not signal a premature end.
+                    it.flush()
+                    finishMovie.await(10, TimeUnit.SECONDS)
+                }
+            }
+            exchange.close()
         }
         server.start()
         val manager = DefaultAudioPlayerManager()
@@ -143,6 +155,7 @@ class JellyfinAudioTrackSelectionTest {
             assertEquals(60_000L, controls.position)
             assertEquals(listOf(50_000L, 60_000L), videoSeeks)
         } finally {
+            finishMovie.countDown()
             controls.detach(player)
             player.destroy()
             source.shutdown()
