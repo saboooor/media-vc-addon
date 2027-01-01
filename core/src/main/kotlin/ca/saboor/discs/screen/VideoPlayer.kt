@@ -220,6 +220,7 @@ class VideoPlayer(
     private fun restartPlayback(positionMs: Long) {
         val version = generation.incrementAndGet()
         val ticket = preroll?.ticket()
+        if (ticket != null && hasPlaylist && hasFfmpeg) preroll.allowJellyfinStartup(ticket)
         displayedPositionMs = positionMs.coerceAtLeast(0)
         playback.restart {
             if (adaptive) CompanionScreens.resetTiming(anchor)
@@ -363,6 +364,7 @@ class VideoPlayer(
         var proc: Process? = null
         val stderrLines = ConcurrentLinkedQueue<String>()
         var lastFrameTimestampMs = effectiveStartMs
+        var retryingPlaylist = false
         var framesRendered = 0L
         var framesDelivered = 0L
         val decodedFrames = AtomicLong()
@@ -479,6 +481,8 @@ class VideoPlayer(
                         }
                     } finally { readMonitor.endRead() }
                 }
+                // A short final segment might never fill the normal preroll.
+                if (!first && ticket != null) preroll?.ready(ticket)
             }
 
             // Keep the normal map/subtitle clock intact. Only opted-in clients get early
@@ -486,7 +490,7 @@ class VideoPlayer(
             val prepared = Channel<Prepared>(24)
             advanceJob = CoroutineScope(currentCoroutineContext()).launch(Dispatchers.IO) {
                 try {
-                    val deliveryAhead = AdvanceDelivery(version, outputSize, colorInfoReady)
+                    val deliveryAhead = AdvanceDelivery(version, outputSize, colorInfoReady, effectiveStartMs)
                     for (raw in buffer.frames) {
                         val frame = deliveryAhead.prepare(raw)
                         if (frame.raw == null) buffer.release(raw)
@@ -628,6 +632,7 @@ class VideoPlayer(
             if (!currentCoroutineContext().isActive || stopped.get()) return
             if (preferPlaylist && proc != null && framesRendered == 0L && e is IOException) {
                 preferPlaylist = false
+                retryingPlaylist = true
                 val exit = runCatching { proc.exitValue() }.getOrNull()
                 val details = ffmpegDiagnostics(stderrLines.toList().takeLast(8), activeSourceUrl)
                 logger.warn("Jellyfin playlist failed on screen '${screen.name}' at ${effectiveStartMs}ms " +
@@ -656,7 +661,7 @@ class VideoPlayer(
             closeCompanionOutputs()
             watchdogJob?.cancel()
             decoderJob?.cancel()
-            if (ticket != null) preroll?.ready(ticket)
+            if (ticket != null && !retryingPlaylist) preroll?.ready(ticket)
             val p = proc
             if (p != null) {
                 // Inspect the exit BEFORE cleanup kills a still-running process. A seek cancels
@@ -808,6 +813,7 @@ class VideoPlayer(
         val version: Long,
         val size: CompanionResolution.Size,
         val color: Deferred<VideoColorInfo>,
+        val startMs: Long,
     ) {
         private var mapper: VideoToneMapper? = null
         private var rgb: ByteArray? = null
@@ -821,6 +827,9 @@ class VideoPlayer(
             val lead = leads.values.maxOrNull() ?: 0
             if (lead == 0) return normalFrame
 
+            // Build the lead gradually. Submitting a full buffer as soon as the
+            // audio clock appears would overwrite the encoder's first pictures.
+            val targetLead = if (hasPlaylist) minOf(lead.toLong(), (time - startMs).coerceAtLeast(0) / 2) else lead.toLong()
             // Buffered clients share one encode. Each times presentation against its own audio.
             while (generation.get() == version) {
                 val position = playbackPositionMs?.invoke()
@@ -829,7 +838,7 @@ class VideoPlayer(
                     continue
                 }
                 val timing = videoTiming?.invoke(time)
-                val remaining = (timing?.leadMs?.toLong() ?: (time - position)) - lead
+                val remaining = (timing?.leadMs?.toLong() ?: (time - position)) - targetLead
                 if (remaining <= 0) break
                 delay(remaining.coerceAtMost(30))
             }

@@ -516,7 +516,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
 
             // The screen may start before the decoder attaches to the playback controls.
             controls.normalizeStartPosition(track)
-            if (controls.transitionPartner == null) screenManager?.prepareVideo(block, controls.videoPreroll)
+            if (controls.transitionPartner == null) screenManager?.prepareVideo(block, controls.videoPreroll, identifier)
             val job = if (noteBlock == null) audioPlayerManager.startTrackJob(
                 track = track, pvSource = pvSource, distance = distance,
                 svcChannel = svcChannel, controls = controls
@@ -537,7 +537,7 @@ class JukeboxEventListener : Listener, PluginKoinComponent {
                     screenManager?.onJukeboxPause(block, isPaused)
                 }
                 controls.onSeek = { targetMs ->
-                    screenManager?.prepareVideo(block, controls.videoPreroll)
+                    screenManager?.prepareVideo(block, controls.videoPreroll, identifier)
                     screenManager?.onJukeboxSeek(block, targetMs)
                 }
                 val videoIdentifier = track.info.uri?.takeIf { it.isNotBlank() } ?: track.info.identifier?.takeIf { it.isNotBlank() } ?: identifier

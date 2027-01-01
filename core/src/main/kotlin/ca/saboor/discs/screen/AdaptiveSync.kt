@@ -6,10 +6,18 @@ import java.util.concurrent.atomic.AtomicLong
 class VideoPreroll {
     private val generation = AtomicLong()
     @Volatile private var deadline = 0L
+    private var started = 0L
 
     @Synchronized fun begin(now: Long = System.nanoTime()) {
         generation.incrementAndGet()
+        started = now
         deadline = now + 500_000_000L
+    }
+
+    // A cold remote transcode can take seconds. Only extend a live startup/seek
+    // gate, never pause audio that has already started or reset the timeout on retry.
+    @Synchronized internal fun allowJellyfinStartup(ticket: Long, now: Long = System.nanoTime()) {
+        if (ticket == generation.get() && waiting(now)) deadline = started + 10_000_000_000L
     }
 
     fun ticket() = generation.get()

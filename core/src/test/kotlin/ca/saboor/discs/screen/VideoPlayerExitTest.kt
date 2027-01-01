@@ -84,6 +84,39 @@ head -c 24 /dev/zero
         } finally { player.stop() }
     }
 
+    @Test fun `playlist fallback keeps preroll until even a short MKV is ready`(@TempDir folder: Path) = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
+        val marker = folder.resolve("failed").toFile()
+        val ffmpeg = folder.resolve("decoder").toFile()
+        ffmpeg.writeText("""#!/bin/sh
+if [ ! -f '${marker.path}' ]; then touch '${marker.path}'; exit 1; fi
+echo "showinfo s:2x2 pts_time:0" >&2
+head -c 24 /dev/zero
+""")
+        assertTrue(ffmpeg.setExecutable(true))
+        val gate = VideoPreroll()
+        val waitingAtFallback = CompletableDeferred<Boolean>()
+        val done = CompletableDeferred<Unit>()
+        val screen = Screen("test", "empty", "NORTH", 1, 1, emptyList(), listOf(listOf(27)))
+        val player = VideoPlayer(screen, "http://example.invalid/main.m3u8?segmentContainer=ts",
+            ffmpegPath = ffmpeg.path, coroutineScope = this, preroll = gate,
+            playbackPositionMs = { if (gate.waiting()) null else 0L },
+            sourceUrlForSeek = {
+                waitingAtFallback.complete(gate.waiting())
+                "http://example.invalid/stream.mkv"
+            },
+            onCompletion = { done.complete(Unit) })
+        try {
+            gate.begin()
+            player.start()
+            withTimeout(5000) {
+                assertTrue(waitingAtFallback.await())
+                done.await()
+            }
+            assertFalse(gate.waiting())
+        } finally { player.stop() }
+    }
+
     @Test fun `truncated movie stream is recovered but real endings remain finished`() {
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 49_299))
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 0))
