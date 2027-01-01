@@ -50,8 +50,13 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
 
         fun load(manager: AudioPlayerManager, url: String, label: String,
                  resumable: Boolean = false): InternalAudioTrack = use {
-            val track = source.loadItem(manager, AudioReference(url, label)) as? InternalAudioTrack
-                ?: throw JellyfinException("Jellyfin did not return a supported audio file.")
+            val track = source.loadItem(manager, AudioReference(url, label)) as? InternalAudioTrack ?: run {
+                // A missing movie stream (e.g. HTTP 404) is a failed media probe.
+                // Keep it distinct from a revoked grant or a retired connection.
+                val message = "Jellyfin did not return a supported audio file."
+                if (resumable) throw FriendlyException(message, FriendlyException.Severity.COMMON, null)
+                throw JellyfinException(message)
+            }
             ManagedTrack(track, this, resumable)
         }
     }
