@@ -50,11 +50,15 @@ final class AdaptiveBuffer {
             var first = frames.getFirst();
             // Decode the opening picture immediately to warm the decoder. PresentationQueue
             // still holds it for voice. Keep the rest compressed until close to upload.
-            if (first.timing().targetMs() != 0 && first.timing().remainingMs(now) > 55
+            long remaining = first.timing().remainingMs(now);
+            if (first.timing().targetMs() != 0 && remaining > 55
                     && now - first.timing().receivedNs() < 800_000_000L) break;
             if (due != null) pressure++;
             due = frames.removeFirst();
             bytes -= due.jpeg().length;
+            // A burst can bring two pictures into the decode window at once.
+            // Keep the earlier one if it still has time to reach the screen.
+            if (remaining > 0) break;
         }
         return due;
     }
