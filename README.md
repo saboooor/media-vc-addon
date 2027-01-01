@@ -479,7 +479,7 @@ Theatre lights fade to level 0 over three seconds of playback and brighten back 
 
 ### Jellyfin audio tracks
 
-During movie, episode, or music-video playback, open jukebox controls → **Audio track** to choose a language or commentary track. **Automatic / default** restores Jellyfin's default. Switching resumes at the current position and preserves pause, volume, effects, and speaker settings; linked video/subtitles follow the resumed position. Seek and decoder clones retain the selection for the current playback. Wait for an active crossfade to finish before switching. Each new queue song uses its own default audio.
+During movie, episode, or music-video playback, open jukebox controls → **Audio track** to choose a language or commentary track. **Automatic / default** restores Jellyfin's default. Switching preserves pause, volume, effects, and speaker settings. The screen keeps the video it already buffered and resumes at the same position when the new audio is ready. Selecting the current track again leaves playback uninterrupted. Seek and decoder clones retain the selection for the current playback. Wait for an active crossfade to finish before switching. Each new queue song uses its own default audio.
 
 For explicit track selections, Jellyfin sends Matroska containing the copied video stream and the selected audio transcoded to stereo AAC; the audio decoder ignores video. This works around Jellyfin servers that ignore audio-track indices on their audio-only route, but uses more bandwidth and requires video playback/audio-transcoding permission. Authentication remains in headers.
 

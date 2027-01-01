@@ -212,12 +212,15 @@ class PlaybackControls(
 
     @Synchronized fun selectJellyfinAudioTrack(track: ca.saboor.discs.jellyfin.JellyfinClient.AudioTrack?): Boolean {
         if (transitionPartner != null || !hasJellyfinAudioTracks) return false
+        if (jellyfinTrack()?.selectedAudioTrack == track) return true
         val target = position
         val replacements = players.map { player ->
             val current = player.playingTrack as? JellyfinTranscodedTrack ?: return false
             player to current.withAudioTrack(track, target).also { it.userData = current.userData }
         }
-        applySeek(target, duration) {
+        // The movie position hasn't changed. Hold the existing video queue on
+        // the unavailable audio clock until the replacement track sends a frame.
+        restartAudio(target, duration) {
             replacements.forEach { (player, replacement) -> player.stopTrack(); player.playTrack(replacement) }
         }
         return true
@@ -302,10 +305,11 @@ class PlaybackControls(
         val length = duration
         val last = (length - 1).coerceAtLeast(0)
         val target = positionMs.coerceIn(trimmedStartMs.coerceAtMost(last), last)
-        applySeek(target, length) { players.forEach { seekPlayer(it, target) } }
+        restartAudio(target, length) { players.forEach { seekPlayer(it, target) } }
+        onSeek?.invoke(target)
     }
 
-    private inline fun applySeek(target: Long, length: Long, updatePlayers: () -> Unit) {
+    private inline fun restartAudio(target: Long, length: Long, updatePlayers: () -> Unit) {
         initialPositionMs = target
         bufferingDuration = length
         transmission = null
@@ -314,7 +318,6 @@ class PlaybackControls(
         spectrum.reset()
         mixAnalysis.reset()
         lastDetectedBpm = null
-        onSeek?.invoke(target)
     }
 }
 
