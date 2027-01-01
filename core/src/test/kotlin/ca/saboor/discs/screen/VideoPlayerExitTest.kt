@@ -74,6 +74,7 @@ head -c 24 /dev/zero
             val commands = calls.readLines()
             assertEquals(3, commands.size)
             assertFalse(commands.first().contains("-ss "))
+            assertTrue(commands.first().contains("-http_multiple 0 "))
             assertTrue(commands.first().contains("trim=start=2121ms,setpts=PTS-STARTPTS,"))
             assertTrue(commands.first().contains("-t 4000ms "))
             assertFalse(commands[1].contains("-ss "))

@@ -305,7 +305,7 @@ class VideoPlayer(
             chooseUserAgent(activeSourceUrl),
             sourceAuthorization,
             sourceHeaders,
-            skipSegments = (playlistStartMs / segmentMs).toInt()
+            skipSegments = if (preferPlaylist) (playlistStartMs / segmentMs).toInt() else null
         ) else null
 
         val outputSizeReady = CompletableDeferred<CompanionResolution.Size>()
@@ -324,7 +324,11 @@ class VideoPlayer(
         }
         if (seekProxy != null) {
             command.addAll(proxiedInputOptions())
-            if (!preferPlaylist && activeSourceUrl.contains(".m3u8", ignoreCase = true)) {
+            if (preferPlaylist) {
+                // The proxy already reads ahead. Opening a second segment here delays
+                // the first frame until both HTTP responses have started.
+                command.addAll(listOf("-http_multiple", "0"))
+            } else if (activeSourceUrl.contains(".m3u8", ignoreCase = true)) {
                 command.addAll(listOf("-allowed_extensions", "ALL"))
             }
         }

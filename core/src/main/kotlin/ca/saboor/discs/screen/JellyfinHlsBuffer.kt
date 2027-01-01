@@ -1,0 +1,99 @@
+package ca.saboor.discs.screen
+
+import java.io.DataInputStream
+import java.io.EOFException
+import java.io.IOException
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+
+/** Buffer only the current and next two compressed TS segments from the authenticated movie origin. */
+internal class JellyfinHlsBuffer(
+    source: URI,
+    private val userAgent: String,
+    private val authorization: String,
+    rewrite: (String, MutableList<URI>) -> String,
+) : AutoCloseable {
+    // The fixed VOD playlist can be requested more than once. Never retain a
+    // partial body or an index from a failed download.
+    private val manifest by lazy {
+        val text = download(source, playlist = true) ?: throw IOException("Jellyfin playlist too large")
+        val segments = mutableListOf<URI>()
+        rewrite(text.decodeToString(), segments).encodeToByteArray() to segments
+    }
+    val playlist get() = manifest.first
+    val urls: List<URI> get() = manifest.second
+    val closed get() = reader.isShutdown
+
+    // One reader keeps Jellyfin's transcode requests in order and lets the
+    // current segment use the full bandwidth of a slow connection.
+    private val reader = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "disc-jellyfin-segments").apply { isDaemon = true }
+    }
+    private val window = mutableMapOf<Int, Future<ByteArray?>>()
+
+    fun read(index: Int): ByteArray? {
+        val request = synchronized(this) {
+            val last = minOf(index + READ_AHEAD, urls.lastIndex)
+            window.keys.removeIf { it !in index..last }
+            for (number in index..last) {
+                window.getOrPut(number) { reader.submit<ByteArray?> { download(urls[number]) } }
+            }
+            window.getValue(index)
+        }
+        return request.get()
+    }
+
+    private fun download(uri: URI, playlist: Boolean = false): ByteArray? {
+        val limit = if (playlist) MAX_PLAYLIST_BYTES else MAX_SEGMENT_BYTES
+        val request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(25))
+            .header("User-Agent", userAgent).header("Authorization", authorization).build()
+        for (attempt in 1..3) {
+            if (reader.isShutdown) throw InterruptedException()
+            try {
+                val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+                response.body().use { body ->
+                    val status = response.statusCode()
+                    if (status != 200) {
+                        if (status !in 500..599 && status != 408 && status != 429)
+                            throw IllegalStateException("HTTP $status")
+                        throw IOException("HTTP $status")
+                    }
+                    val length = response.headers().firstValueAsLong("Content-Length").orElse(-1)
+                    // An unusually large segment uses the ordinary streaming proxy.
+                    if (length > limit) return null
+                    val data = if (length >= 0) ByteArray(length.toInt()).also { DataInputStream(body).readFully(it) }
+                        else body.readNBytes(limit + 1)
+                    if (data.size > limit) return null
+                    if (data.isEmpty() || (!playlist && data.size % TS_PACKET_BYTES != 0))
+                        throw EOFException("Incomplete Jellyfin response")
+                    return data
+                }
+            } catch (e: IOException) {
+                if (reader.isShutdown || attempt == 3) throw e
+                Thread.sleep(100L * attempt)
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    override fun close() {
+        reader.shutdownNow()
+        window.values.forEach { it.cancel(true) }
+        window.clear()
+    }
+
+    private companion object {
+        const val READ_AHEAD = 2
+        const val TS_PACKET_BYTES = 188
+        const val MAX_SEGMENT_BYTES = 6 * 1024 * 1024
+        const val MAX_PLAYLIST_BYTES = 16 * 1024 * 1024
+        val http: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10))
+            .followRedirects(HttpClient.Redirect.NEVER).build()
+    }
+}
