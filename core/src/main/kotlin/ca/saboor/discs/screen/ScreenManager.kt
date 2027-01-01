@@ -2,6 +2,7 @@ package ca.saboor.discs.screen
 
 import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.jellyfin.JellyfinClient
+import ca.saboor.discs.jellyfin.JellyfinException
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.reflect.TypeToken
@@ -382,13 +383,21 @@ class ScreenManager : PluginKoinComponent {
         }
     }
 
-    internal fun prepareVideo(block: Block, gate: VideoPreroll) {
+    internal fun prepareVideo(block: Block, gate: VideoPreroll, identifier: String) {
         val settings = config.screen
-        if (!settings.enabled || !settings.companionRgb || !settings.companionAdaptiveSync) return
+        if (!settings.enabled || !settings.companionAdaptiveSync) return
+        val jellyfin = identifier.startsWith("jellyfin:")
+        if (!settings.companionRgb && !jellyfin) return
         val screen = getScreenForJukebox(block) ?: return
         val range = settings.maxDistance.coerceIn(8, 128) + kotlin.math.hypot(screen.columns.toDouble(), screen.rows.toDouble()) / 2
-        if (PlayerAudience.nearby(screen.worldName, screen.centerX, screen.centerY, screen.centerZ, range)
-                .any { CompanionScreens.buffered(it) }) gate.begin()
+        val viewers = PlayerAudience.nearby(screen.worldName, screen.centerX, screen.centerY, screen.centerZ, range)
+        if (settings.companionRgb && viewers.any(CompanionScreens::buffered)) {
+            gate.begin()
+        } else if (jellyfin && viewers.any(PlayerAudience::canReceiveScreen)) {
+            // Map viewers also need the first video frame aligned with voice playback.
+            val grant = try { jellyfinLibrary.resolve(identifier).second } catch (_: JellyfinException) { return }
+            if (grant.isVideo) gate.begin()
+        }
     }
 
     internal fun onJukeboxPlay(
@@ -491,7 +500,7 @@ class ScreenManager : PluginKoinComponent {
                         return@launch
                     }
                 } else null
-                if (jellyfin != null && jellyfin.second.type !in listOf("Movie", "Episode", "MusicVideo", "Video")) return@launch
+                if (jellyfin != null && !jellyfin.second.isVideo) return@launch
                 val sourceAuthorization = jellyfin?.first?.session?.let {
                     ca.saboor.discs.jellyfin.JellyfinClient.authorization(it.deviceId, it.token)
                 }

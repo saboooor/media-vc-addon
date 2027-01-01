@@ -16,7 +16,12 @@ class JellyfinLibrary(private val file: Path,
         val transcodingEnabled: Boolean get() = !directPlay
         override fun toString() = "Jellyfin connection $id"
     }
-    data class Grant(val id: UUID, val connection: UUID, val mediaId: String, val label: String, val type: String? = "Audio", val durationMs: Long = 0)
+    data class Grant(val id: UUID, val connection: UUID, val mediaId: String, val label: String, val type: String? = "Audio", val durationMs: Long = 0) {
+        internal val isVideo get() = when (type) {
+            "Movie", "Episode", "MusicVideo", "Video" -> true
+            else -> false
+        }
+    }
     private class State(val connections: List<Connection> = emptyList(), val grants: List<Grant> = emptyList())
     private class Snapshot(val connections: Map<UUID, Connection>, val grants: Map<UUID, Grant>) {
         val byId = connections.values.associateBy { it.id }

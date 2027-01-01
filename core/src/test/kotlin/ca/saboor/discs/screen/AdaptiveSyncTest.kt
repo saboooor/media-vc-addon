@@ -24,6 +24,33 @@ class AdaptiveSyncTest {
         assertFalse(gate.waiting(2 * second))
     }
 
+    @Test fun `cold Jellyfin startup is bounded from the initial request even across retries`() {
+        val gate = VideoPreroll()
+        gate.begin(second)
+        val ticket = gate.ticket()
+        gate.allowJellyfinStartup(ticket, second + 100_000_000)
+        assertTrue(gate.waiting(10 * second))
+        gate.allowJellyfinStartup(ticket, 10 * second)
+        assertFalse(gate.waiting(11 * second))
+    }
+
+    @Test fun `Jellyfin startup cannot reopen a released expired or superseded gate`() {
+        val gate = VideoPreroll()
+        gate.begin(0)
+        val first = gate.ticket()
+        gate.allowJellyfinStartup(first, second)
+        assertFalse(gate.waiting(second))
+        gate.begin(2 * second)
+        gate.allowJellyfinStartup(first, 2 * second)
+        assertFalse(gate.waiting(3 * second))
+        gate.begin(4 * second)
+        val current = gate.ticket()
+        gate.allowJellyfinStartup(current, 4 * second)
+        gate.ready(current)
+        gate.allowJellyfinStartup(current, 4 * second)
+        assertFalse(gate.waiting(4 * second))
+    }
+
     @Test fun `late reports grow quickly and repeated early ones shrink slowly`() {
         viewer.report(-100, false, 0)
         assertEquals(300, viewer.lead)
