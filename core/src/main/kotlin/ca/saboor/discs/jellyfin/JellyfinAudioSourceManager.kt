@@ -2,6 +2,7 @@ package ca.saboor.discs.jellyfin
 
 import java.io.DataInput
 import java.io.DataOutput
+import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.util.UUID
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
@@ -106,9 +107,10 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
                 // Recheck the grant on every language switch/restart, including disconnected owners.
                 val current = library.resolve(reference.identifier)
                 if (current.first.session !== connection.session) throw JellyfinException("Jellyfin connection changed. Restart playback.")
-                val audioUrl = if (selected == null) client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", position)
-                    else client.selectedAudioStreamUrl(connection.session, grant.mediaId, selected, position)
-                backend.load(manager, audioUrl, grant.label)
+                if (selected == null) {
+                    val audioUrl = client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", position)
+                    backend.load(manager, audioUrl, grant.label)
+                } else loadSelectedAudio(backend, manager, connection, grant, selected, position)
             })
         } catch (e: FriendlyException) {
             if (!connection.transcodingEnabled && e.message?.contains("supported audio tracks", true) == true) {
@@ -127,6 +129,27 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
             throw e
         }
     }
+
+    private fun loadSelectedAudio(
+        backend: Backend, manager: AudioPlayerManager, connection: JellyfinLibrary.Connection,
+        grant: JellyfinLibrary.Grant, track: JellyfinClient.AudioTrack, position: Long
+    ): InternalAudioTrack {
+        fun load(limitVideo: Boolean): InternalAudioTrack {
+            val url = client.selectedAudioStreamUrl(connection.session, grant.mediaId, track, position, limitVideo)
+            return backend.load(manager, url, grant.label)
+        }
+        if (connection.videoMaxHeight == 0) return load(limitVideo = false)
+        return try {
+            load(limitVideo = true)
+        } catch (e: Exception) {
+            // Some Jellyfin users can transcode audio but only copy video.
+            if (e !is FriendlyException && e !is JellyfinException) throw e
+            val causes = generateSequence<Throwable>(e) { it.cause }
+            if (Thread.currentThread().isInterrupted || causes.any { it is InterruptedException || it is InterruptedIOException }) throw e
+            load(limitVideo = false)
+        }
+    }
+
     override fun isTrackEncodable(track: AudioTrack) = false
     override fun encodeTrack(track: AudioTrack, output: DataOutput) { throw UnsupportedOperationException() }
     override fun decodeTrack(info: AudioTrackInfo, input: DataInput): AudioTrack? = null

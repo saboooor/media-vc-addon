@@ -145,11 +145,20 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
     }
 
     /** The video route maps the requested stream; Jellyfin's audio route can ignore it for movies. */
-    fun selectedAudioStreamUrl(session: Session, itemId: String, track: AudioTrack, positionMs: Long): String {
+    fun selectedAudioStreamUrl(session: Session, itemId: String, track: AudioTrack, positionMs: Long): String =
+        selectedAudioStreamUrl(session, itemId, track, positionMs, limitVideo = false)
+
+    internal fun selectedAudioStreamUrl(session: Session, itemId: String, track: AudioTrack, positionMs: Long,
+                                        limitVideo: Boolean): String {
         require(track.index >= 0)
+        // This route always muxes video. The voice decoder discards it, so use
+        // one small frame per second within a 256 kbps combined target when capped.
+        val video = if (limitVideo) {
+            "&videoCodec=h264&allowVideoStreamCopy=false&maxWidth=426&maxHeight=240&maxFramerate=1&videoBitRate=64000"
+        } else "&videoCodec=copy&allowVideoStreamCopy=true"
         return session.baseUrl + "Videos/${mediaId(itemId)}/stream.mkv?static=false" +
             "&mediaSourceId=${URLEncoder.encode(track.mediaSourceId, Charsets.UTF_8)}&audioStreamIndex=${track.index}" +
-            "&videoCodec=copy&allowVideoStreamCopy=true&audioCodec=aac&allowAudioStreamCopy=false" +
+            video + "&audioCodec=aac&allowAudioStreamCopy=false" +
             "&audioBitRate=192000&audioChannels=2&subtitleStreamIndex=-1" +
             "&startTimeTicks=${positionMs.coerceIn(0, Long.MAX_VALUE / 10_000) * 10_000}&playSessionId=${UUID.randomUUID()}"
     }

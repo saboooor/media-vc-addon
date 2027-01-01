@@ -18,7 +18,16 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.Audio
 class JellyfinAudioTrackSelectionTest {
     @TempDir lateinit var directory: Path
 
-    @Test fun `switching language uses selected stream and preserves position pause volume and seeks`() {
+    @Test fun `switching language uses selected stream and preserves position pause volume and seeks`() =
+        switchLanguage()
+
+    @Test fun `audio-only transcoding permission preserves the selection using video copy`() =
+        switchLanguage(rejectVideo = true)
+
+    @Test fun `disabling the video cap never requests a second video transcode for voice`() =
+        switchLanguage(capOff = true)
+
+    private fun switchLanguage(rejectVideo: Boolean = false, capOff: Boolean = false) {
         val wav = ByteBuffer.allocate(44 + 16000).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(36 + 16000); put("WAVEfmt ".toByteArray()); putInt(16)
             putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
@@ -55,6 +64,12 @@ class JellyfinAudioTrackSelectionTest {
             headers.add(exchange.requestHeaders.getFirst("Authorization") ?: "missing")
             val isPlaybackInfo = exchange.requestURI.path.contains("PlaybackInfo")
             val isVideoMkv = exchange.requestURI.path.startsWith("/Videos/")
+            if (rejectVideo && isVideoMkv && exchange.requestURI.rawQuery.contains("videoCodec=h264")) {
+                // This account has audio transcoding permission only.
+                exchange.sendResponseHeaders(403, -1)
+                exchange.close()
+                return@createContext
+            }
             val bytes = when {
                 isPlaybackInfo -> """{"MediaSources":[{"Id":"source 1","MediaStreams":[
                     {"Type":"Video","Index":0},
@@ -84,6 +99,7 @@ class JellyfinAudioTrackSelectionTest {
             val session = JellyfinClient.Session("http://127.0.0.1:${server.address.port}/", id, "private-token", "device")
             val connection = library.connect(UUID.randomUUID(), session)
             val reference = library.grant(connection, JellyfinClient.Media(id, "Movie", "", "", 120_000, "Movie"))
+            if (capOff) library.setVideoMaxHeight(connection.owner, 0)
             val track = source.loadItem(manager, AudioReference(reference, null)) as JellyfinTranscodedTrack
             player.playTrack(track); controls.attach(player); controls.togglePause()
             val tracks = controls.loadJellyfinAudioTracks()
@@ -104,13 +120,21 @@ class JellyfinAudioTrackSelectionTest {
             assertEquals(4, clone.selectedAudioTrack!!.index)
             assertEquals(4, clone.restartAt(60_000).selectedAudioTrack!!.index)
             val deadline = System.nanoTime() + 10_000_000_000L
-            while (paths.none { it.startsWith("/Videos/") } && System.nanoTime() < deadline) Thread.sleep(20)
-            val selectedPath = paths.firstOrNull { it.startsWith("/Videos/") }
-            assertNotNull(selectedPath, "Should have received /Videos/ request within timeout")
-            assertTrue(selectedPath!!.contains("audioStreamIndex=4"))
-            assertTrue(selectedPath.contains("mediaSourceId=source+1"))
-            assertTrue(selectedPath.contains("startTimeTicks=500000000"))
-            assertFalse(selectedPath.contains("private-token"))
+            val codec = if (rejectVideo || capOff) "copy" else "h264"
+            while (paths.none { it.contains("videoCodec=$codec") } && System.nanoTime() < deadline) Thread.sleep(20)
+            val videoPaths = paths.filter { it.startsWith("/Videos/") }
+            assertTrue(videoPaths.any { it.contains("videoCodec=$codec") })
+            if (capOff) assertTrue(videoPaths.all { it.contains("videoCodec=copy") })
+            else {
+                assertTrue(videoPaths.first().contains("maxFramerate=1"))
+                assertTrue(videoPaths.first().contains("allowVideoStreamCopy=false"))
+            }
+            for (path in videoPaths) {
+                assertTrue(path.contains("audioStreamIndex=4"))
+                assertTrue(path.contains("mediaSourceId=source+1"))
+                assertTrue(path.contains("startTimeTicks=500000000"))
+                assertFalse(path.contains("private-token"))
+            }
             assertTrue(headers.all { it.contains("private-token") })
             controls.seekTo(60_000)
             assertEquals(4, controls.selectedJellyfinAudioTrack)
