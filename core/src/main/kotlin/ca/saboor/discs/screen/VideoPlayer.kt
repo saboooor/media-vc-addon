@@ -210,6 +210,10 @@ class VideoPlayer(
         if (isPaused) paused.first { !it }
     }
 
+    // A capped Jellyfin source offers a full VOD playlist plus a position-specific
+    // MKV fallback. Remember a rejected playlist across seeks on the same player.
+    private var preferPlaylist = sourceUrlForSeek != null && sourceUrl.substringBefore('?').endsWith(".m3u8", true)
+
     private fun restartPlayback(positionMs: Long) {
         val version = generation.incrementAndGet()
         val ticket = preroll?.ticket()
@@ -285,7 +289,8 @@ class VideoPlayer(
         val activeVideoSize = if (usingHighResolution) videoSize else mapVideoSize
 
         val effectiveStartMs = maxOf(startPositionMs, playbackPositionMs?.invoke() ?: 0L)
-        val activeSourceUrl = sourceUrlForSeek?.invoke(effectiveStartMs) ?: sourceUrl
+        val seekUrl = if (preferPlaylist) null else sourceUrlForSeek
+        val activeSourceUrl = seekUrl?.invoke(effectiveStartMs) ?: sourceUrl
         // MP4 metadata can live after the media data, including on initial playback.
         // Keep every network input seekable so FFmpeg can probe the end and return
         // to the first packet without buffering the entire original-quality file.
@@ -305,14 +310,14 @@ class VideoPlayer(
         command.add("-hide_banner")
         command.add("-nostats")
         command.addAll(listOf("-progress", "pipe:2"))
-        if (sourceUrlForSeek == null && effectiveStartMs > 0) {
+        if (seekUrl == null && effectiveStartMs > 0) {
             val sec = effectiveStartMs / 1000.0
             command.add("-ss")
             command.add(String.format(Locale.US, "%.3f", sec))
         }
         if (seekProxy != null) {
             command.addAll(proxiedInputOptions())
-            if (activeSourceUrl.contains(".m3u8", ignoreCase = true)) {
+            if (!preferPlaylist && activeSourceUrl.contains(".m3u8", ignoreCase = true)) {
                 command.addAll(listOf("-allowed_extensions", "ALL"))
             }
         }
@@ -320,6 +325,11 @@ class VideoPlayer(
         command.addAll(decoderInputOptions())
         command.add("-i")
         command.add(seekProxy?.url ?: activeSourceUrl)
+        // Jellyfin can repeat the last GOP for a partial final segment. Never
+        // queue frames past the end of the audio clock.
+        if (preferPlaylist && durationMs > effectiveStartMs) {
+            command.addAll(listOf("-t", "${durationMs - effectiveStartMs}ms"))
+        }
         command.addAll(listOf("-map", "0:v:0", "-an", "-sn", "-dn"))
         command.addAll(listOf("-sws_flags", "fast_bilinear"))
         command.add("-vf")
@@ -566,6 +576,7 @@ class VideoPlayer(
             }
 
             currentCoroutineContext().ensureActive()
+            if (preferPlaylist && framesRendered == 0L) throw StalledPlayback(effectiveStartMs, "playlist produced no video")
             if (!stopped.get() && isNetworkStream && streamEndedEarly(durationMs, lastFrameTimestampMs)) {
                 withTimeoutOrNull(2000L) { stderrJob.join() }
                 val details = ffmpegDiagnostics(stderrLines, sourceUrl)
@@ -603,9 +614,14 @@ class VideoPlayer(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (e is ResyncPlayback) throw e
+            if (!currentCoroutineContext().isActive || stopped.get()) return
+            if (preferPlaylist && proc != null && framesRendered == 0L && e is IOException) {
+                preferPlaylist = false
+                logger.warn("Jellyfin playlist unavailable for screen '${screen.name}', falling back to progressive video")
+                throw ResyncPlayback(effectiveStartMs)
+            }
             if (e is StalledPlayback) throw StalledPlayback(e.positionMs, e.message ?: "video interrupted",
                 maxOf(e.decodedDurationMs, lastFrameTimestampMs - effectiveStartMs))
-            if (!currentCoroutineContext().isActive || stopped.get()) return
             if (stalled.get()) throw StalledPlayback(lastFrameTimestampMs,
                 decodedDurationMs = (lastFrameTimestampMs - effectiveStartMs).coerceAtLeast(0))
             if (proc == null && e is IOException) {

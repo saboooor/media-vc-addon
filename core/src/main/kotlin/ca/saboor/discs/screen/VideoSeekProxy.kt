@@ -146,8 +146,7 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
         }
     }
 
-    private fun resolvePlaylistUri(base: URI, raw: String): String {
-        val resolved = base.resolve(raw)
+    private fun resolvePlaylistUri(base: URI, resolved: URI): String {
         if (!resolved.host.equals(base.host, ignoreCase = true)) return resolved.toString()
         // Reverse-proxied media servers (e.g. Jellyfin) often embed their internal backend port
         // or scheme in playlist segment URLs; keep the public entry scheme and authority instead.
@@ -161,16 +160,27 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
 
     private fun rewritePlaylist(playlist: String, base: URI): String {
         val uriAttrRegex = Regex("""URI="([^"]+)"""")
-        val proxyBase = "http://127.0.0.1:${server.address.port}$fetchPath?u="
+        fun localUrl(raw: String): String {
+            val resolved = base.resolve(raw)
+            // FFmpeg checks the segment path extension before opening the URL, even
+            // when the real filename is present in the proxy query string.
+            val path = resolved.path.orEmpty()
+            val suffix = when {
+                path.endsWith(".ts", true) -> ".ts"
+                path.endsWith(".m3u8", true) -> ".m3u8"
+                else -> ""
+            }
+            val target = URLEncoder.encode(resolvePlaylistUri(base, resolved), Charsets.UTF_8)
+            return "http://127.0.0.1:${server.address.port}$fetchPath$suffix?u=$target"
+        }
         return playlist.lineSequence().joinToString("\n") { line ->
             val trimmed = line.trim()
             when {
                 trimmed.isEmpty() -> line
                 trimmed.startsWith("#") -> uriAttrRegex.replace(line) { match ->
-                    val resolved = resolvePlaylistUri(base, match.groupValues[1])
-                    """URI="$proxyBase${URLEncoder.encode(resolved, Charsets.UTF_8)}""""
+                    """URI="${localUrl(match.groupValues[1])}""""
                 }
-                else -> "$proxyBase${URLEncoder.encode(resolvePlaylistUri(base, trimmed), Charsets.UTF_8)}"
+                else -> localUrl(trimmed)
             }
         }
     }

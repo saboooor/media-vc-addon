@@ -44,6 +44,32 @@ exit 1
         Unit
     }
 
+    @Test fun `unavailable playlist falls back once at the audio position without a double seek`(@TempDir folder: Path) = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
+        val calls = folder.resolve("calls").toFile()
+        val ffmpeg = folder.resolve("decoder").toFile()
+        ffmpeg.writeText("#!/bin/sh\necho \"\$*\" >> '${calls.path}'\nexit 1\n")
+        assertTrue(ffmpeg.setExecutable(true))
+        val positions = mutableListOf<Long>()
+        val done = CompletableDeferred<Unit>()
+        val screen = Screen("test", "empty", "NORTH", 1, 1, emptyList(), listOf(listOf(27)))
+        val player = VideoPlayer(screen, "http://example.invalid/main.m3u8?segmentContainer=ts",
+            ffmpegPath = ffmpeg.path, coroutineScope = this, playbackPositionMs = { 95_121L }, durationMs = 96_121L,
+            sourceUrlForSeek = { positions.add(it); "http://example.invalid/stream.mkv" },
+            onCompletion = { done.complete(Unit) })
+        try {
+            player.start(94_580L)
+            withTimeout(5000) { done.await() }
+            assertEquals(listOf(95_121L), positions)
+            val commands = calls.readLines()
+            assertEquals(2, commands.size)
+            assertTrue(commands.first().contains("-ss 95.121 "))
+            assertTrue(commands.first().contains("-t 1000ms "))
+            assertFalse(commands.last().contains("-ss "))
+            assertFalse(commands.last().contains("-t "))
+        } finally { player.stop() }
+    }
+
     @Test fun `truncated movie stream is recovered but real endings remain finished`() {
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 49_299))
         assertTrue(VideoPlayer.streamEndedEarly(6_420_000, 0))

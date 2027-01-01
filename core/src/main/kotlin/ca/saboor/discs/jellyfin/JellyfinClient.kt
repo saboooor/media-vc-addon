@@ -85,8 +85,22 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
         if (maxHeight != null && maxHeight > 0) cappedVideoStreamUrl(session, itemId, maxHeight, startPositionMs)
         else session.baseUrl + "Videos/${mediaId(itemId)}/stream?static=true"
 
-    /** Requests a lightweight resolution- and bitrate-capped H.264 stream from Jellyfin. */
+    // Each segment is a separate HTTP response. A slow viewer or a paused decoder no
+    // longer has to keep a progressive transcode connection alive for an entire movie.
+    // Jellyfin seeks by segment number and rejects startTimeTicks on segment requests.
+    internal fun cappedVideoPlaylistUrl(session: Session, itemId: String, maxHeight: Int): String =
+        session.baseUrl + "Videos/${mediaId(itemId)}/main.m3u8?segmentContainer=ts&segmentLength=3" +
+            cappedVideoOptions(maxHeight) + "&playSessionId=${UUID.randomUUID()}"
+
+    /** Progressive fallback for servers that cannot deliver HLS. */
     fun cappedVideoStreamUrl(session: Session, itemId: String, maxHeight: Int, startPositionMs: Long = 0): String {
+        return session.baseUrl + "Videos/${mediaId(itemId)}/stream.mkv?static=false" +
+            cappedVideoOptions(maxHeight) +
+            "&startTimeTicks=${startPositionMs.coerceIn(0, Long.MAX_VALUE / 10_000) * 10_000}" +
+            "&playSessionId=${UUID.randomUUID()}"
+    }
+
+    private fun cappedVideoOptions(maxHeight: Int): String {
         val cappedHeight = maxHeight.coerceIn(240, 2160)
         val cappedWidth = (cappedHeight * 16 / 9).coerceAtLeast(426)
         val bitrate = when {
@@ -96,11 +110,8 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
             cappedHeight <= 720 -> 3_000_000
             else -> 5_000_000
         }
-        return session.baseUrl + "Videos/${mediaId(itemId)}/stream.mkv?static=false" +
-            "&videoCodec=h264&maxWidth=$cappedWidth&maxHeight=$cappedHeight&videoBitRate=$bitrate" +
-            "&audioCodec=aac&audioBitRate=64000&audioChannels=2&subtitleStreamIndex=-1" +
-            "&startTimeTicks=${startPositionMs.coerceIn(0, Long.MAX_VALUE / 10_000) * 10_000}" +
-            "&playSessionId=${UUID.randomUUID()}"
+        return "&videoCodec=h264&maxWidth=$cappedWidth&maxHeight=$cappedHeight&videoBitRate=$bitrate" +
+            "&audioCodec=aac&audioBitRate=64000&audioChannels=2&subtitleStreamIndex=-1"
     }
 
     data class AudioTrack(val index: Int, val displayTitle: String, val language: String,
