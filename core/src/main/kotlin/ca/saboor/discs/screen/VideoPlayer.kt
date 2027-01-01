@@ -217,6 +217,7 @@ class VideoPlayer(
     private val hasPlaylist = sourceUrlForSeek != null && sourceUrl.substringBefore('?').endsWith(".m3u8", true)
 
     private var preferPlaylist = hasPlaylist
+    private var playlistNeedsToneMapping = false
 
     private fun restartPlayback(positionMs: Long) {
         val version = generation.incrementAndGet()
@@ -312,7 +313,7 @@ class VideoPlayer(
 
         val outputSizeReady = CompletableDeferred<CompanionResolution.Size>()
         val colorInfoReady = CompletableDeferred<VideoColorInfo>()
-        var toneMapper: VideoToneMapper? = null
+        val rgb24 = preferPlaylist && !playlistNeedsToneMapping
 
         val command = mutableListOf<String>()
         command.add(ffmpegPath)
@@ -357,7 +358,7 @@ class VideoPlayer(
         command.add("-f")
         command.add("rawvideo")
         command.add("-pix_fmt")
-        command.add("rgb48le")
+        command.add(if (rgb24) "rgb24" else "rgb48le")
         command.add("pipe:1")
 
         logger.info("Starting FFmpeg video stream for screen '${screen.name}' at up to $fps FPS using $ffmpegPath")
@@ -452,14 +453,25 @@ class VideoPlayer(
                 }
             }
 
-            val outputSize = try { outputSizeReady.await() } finally { readMonitor.endRead() }
+            val outputSize = try {
+                val size = outputSizeReady.await()
+                // Capped Jellyfin H.264 is normally SDR. If the server passed HDR
+                // through, reopen once at full precision before presenting anything.
+                if (rgb24 && colorInfoReady.await().transfer != VideoTransfer.SDR) {
+                    playlistNeedsToneMapping = true
+                    retryingPlaylist = true
+                    throw ResyncPlayback(effectiveStartMs)
+                }
+                size
+            } finally { readMonitor.endRead() }
             if (stalled.get()) throw StalledPlayback(effectiveStartMs + outputPositionUs.get() / 1000)
             readMonitor.timeoutNanos = TimeUnit.SECONDS.toNanos(15)
             val frameSizeBytes = outputSize.width * outputSize.height * 3
-            val rawFrameBuffer = ByteArray(frameSizeBytes)
-            val buffer = VideoDecodeBuffer(frameSizeBytes * 2)
+            val frameBytes = if (rgb24) frameSizeBytes else frameSizeBytes * 2
+            val buffer = VideoDecodeBuffer(frameBytes)
+            val renderer = FrameRgb(frameSizeBytes, colorInfoReady)
             logger.info("Screen '${screen.name}': using ${buffer.capacity} reusable frame buffers " +
-                "(${buffer.capacity.toLong() * frameSizeBytes * 2 / 1024 / 1024} MiB)")
+                "(${buffer.capacity.toLong() * frameBytes / 1024 / 1024} MiB)")
             decoderJob = coroutineScope.launch(Dispatchers.IO) {
                 var first = true
                 buffer.decode { pixels ->
@@ -487,7 +499,7 @@ class VideoPlayer(
             }
 
             // Keep the normal map/subtitle clock intact. Only opted-in clients get early
-            // frames. With no legacy viewers, release large RGB48 buffers immediately.
+            // frames. With no legacy viewers, release the decode buffers immediately.
             val prepared = Channel<Prepared>(24)
             advanceJob = CoroutineScope(currentCoroutineContext()).launch(Dispatchers.IO) {
                 try {
@@ -561,7 +573,7 @@ class VideoPlayer(
                         }
                         if (nearbyPlayers.isEmpty()) {
                             // Drain decoded frames to preserve timing, but do no color/render work.
-                            sliceAndSend(rawFrameBuffer, nearbyPlayers, outputSize.width, outputSize.height)
+                            noViewers()
                             continue
                         }
                         promptForCompanion(nearbyPlayers)
@@ -576,13 +588,7 @@ class VideoPlayer(
                             framesDelivered++
                             continue
                         }
-                        val mapper = toneMapper ?: VideoToneMapper(colorInfoReady.await().also { color ->
-                            if (color.transfer != VideoTransfer.SDR) {
-                                logger.info("Screen '${screen.name}': tone mapping ${color.transfer} HDR to SDR")
-                            }
-                        }).also { toneMapper = it }
-                        mapper.convert(frame.raw.pixels, rawFrameBuffer)
-                        sliceAndSend(rawFrameBuffer, nearbyPlayers, outputSize.width, outputSize.height, frame.sent)
+                        sliceAndSend(renderer.pixels(frame.raw), nearbyPlayers, outputSize.width, outputSize.height, frame.sent)
                         if (++framesDelivered == 1L) logger.info("Screen '${screen.name}': first video frame delivered " +
                             "to ${nearbyPlayers.size} viewer(s) at ${videoMs}ms (${outputSize.width}x${outputSize.height})")
                     } finally {
@@ -809,15 +815,31 @@ class VideoPlayer(
 
     private data class Prepared(val timestampMs: Long, val raw: VideoDecodeBuffer.Frame?, val sent: Set<UUID>)
 
-    /** One producer per playback. Conversion buffers are private to the advance path. */
+    /** Each delivery path owns its conversion buffer. SDR playlists already arrive in display format. */
+    private inner class FrameRgb(private val bytes: Int, private val color: Deferred<VideoColorInfo>) {
+        private var mapper: VideoToneMapper? = null
+        private var converted: ByteArray? = null
+
+        suspend fun pixels(raw: VideoDecodeBuffer.Frame): ByteArray {
+            if (raw.pixels.size == bytes) return raw.pixels
+            val output = converted ?: ByteArray(bytes).also { converted = it }
+            val converter = mapper ?: VideoToneMapper(color.await().also { info ->
+                if (info.transfer != VideoTransfer.SDR) {
+                    logger.info("Screen '${screen.name}': tone mapping ${info.transfer} HDR to SDR")
+                }
+            }).also { mapper = it }
+            converter.convert(raw.pixels, output)
+            return output
+        }
+    }
+
     private inner class AdvanceDelivery(
         val version: Long,
         val size: CompanionResolution.Size,
-        val color: Deferred<VideoColorInfo>,
+        color: Deferred<VideoColorInfo>,
         val startMs: Long,
     ) {
-        private var mapper: VideoToneMapper? = null
-        private var rgb: ByteArray? = null
+        private val renderer = FrameRgb(size.width * size.height * 3, color)
 
         suspend fun prepare(raw: VideoDecodeBuffer.Frame): Prepared {
             val time = raw.timestampMs
@@ -848,9 +870,7 @@ class VideoPlayer(
             if (generation.get() != version) throw CancellationException("Playback replaced")
             val timing = videoTiming?.invoke(time) ?: return normalFrame
             if (timing.leadMs < -200) return normalFrame
-            val target = rgb ?: ByteArray(size.width * size.height * 3).also { rgb = it }
-            val converter = mapper ?: VideoToneMapper(color.await()).also { mapper = it }
-            converter.convert(raw.pixels, target)
+            val target = renderer.pixels(raw)
             val recipients = leads.filterValues { it > 0 }.keys.toList()
             synchronized(this@VideoPlayer) {
                 context.ensureActive()
@@ -863,14 +883,17 @@ class VideoPlayer(
     }
 
     @Synchronized
+    private fun noViewers() {
+        mapViewers.updatePlayers(emptyList())
+        closeCompanionOutputs()
+        previousViewers = emptySet()
+    }
+
+    @Synchronized
     private fun sliceAndSend(sourceFrame: ByteArray, players: List<Player>, width: Int = totalWidth, height: Int = totalHeight, sent: Set<UUID> = emptySet(), artwork: Artwork? = null) {
         if (stopped.get()) return
+        if (players.isEmpty()) return noViewers()
         mapViewers.updatePlayers(players)
-        if (players.isEmpty()) {
-            closeCompanionOutputs()
-            previousViewers = emptySet()
-            return
-        }
         val remaining = players.filterNot { it.uniqueId in sent }
         val capable = if (companionRgb) remaining.filter(::canSendRgb) else emptyList()
         val timing = if (isCurrentlyImage) null else videoTiming?.invoke(displayedPositionMs)

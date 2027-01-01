@@ -3,7 +3,7 @@ package ca.saboor.discs.screen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 
-/** A shared buffer pool bounds all queued, decoding and presenting RGB48 frames together. */
+/** A shared buffer pool bounds all queued, decoding and presenting frames together. */
 internal class VideoDecodeBuffer(frameBytes: Int, budgetBytes: Int = 96 * 1024 * 1024) {
     val capacity: Int
     private val free: Channel<ByteArray>
