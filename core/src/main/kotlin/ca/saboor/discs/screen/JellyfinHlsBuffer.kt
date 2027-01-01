@@ -17,8 +17,8 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
-import java.util.concurrent.Future
 
 /** Buffer only the current and next two compressed TS segments from the authenticated movie origin. */
 internal class JellyfinHlsBuffer(
@@ -43,7 +43,7 @@ internal class JellyfinHlsBuffer(
     private val reader = Executors.newSingleThreadExecutor { task ->
         Thread(task, "disc-jellyfin-segments").apply { isDaemon = true }
     }
-    private val window = mutableMapOf<Int, Future<ByteArray?>>()
+    private val window = mutableMapOf<Int, CompletableFuture<ByteArray?>>()
     private val timers = CoroutineScope(Dispatchers.IO)
     private var started = false // Only accessed by the segment reader.
 
@@ -52,11 +52,18 @@ internal class JellyfinHlsBuffer(
             val last = minOf(index + READ_AHEAD, urls.lastIndex)
             window.keys.removeIf { it !in index..last }
             for (number in index..last) {
-                window.getOrPut(number) { reader.submit<ByteArray?> { download(urls[number]) } }
+                window.getOrPut(number) { CompletableFuture.supplyAsync({ download(urls[number]) }, reader) }
             }
             window.getValue(index)
         }
         return request.get()
+    }
+
+    // A seek may leave just a fraction of the first segment. Wait for the
+    // first prefetch without holding the decoder or retaining segment bytes.
+    fun whenBuffered(release: () -> Unit) {
+        val next = synchronized(this) { window[1] }
+        if (next == null) release() else next.whenComplete { _, _ -> release() }
     }
 
     private fun download(uri: URI, playlist: Boolean = false): ByteArray? {
