@@ -7,6 +7,7 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -16,6 +17,8 @@ import org.junit.jupiter.api.Test
 class JellyfinHlsBufferTest {
     private fun movie(serve: (HttpExchange) -> Unit, test: (VideoSeekProxy) -> Unit) {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val workers = Executors.newFixedThreadPool(3)
+        server.executor = workers
         server.createContext("/") { exchange ->
             exchange.use {
                 if (it.requestHeaders.getFirst("Authorization") != "MediaBrowser Token=\"test\"")
@@ -27,7 +30,10 @@ class JellyfinHlsBufferTest {
         try {
             VideoSeekProxy("http://127.0.0.1:${server.address.port}/main.m3u8", "player",
                 "MediaBrowser Token=\"test\"", skipSegments = 0).use(test)
-        } finally { server.stop(0) }
+        } finally {
+            server.stop(0)
+            workers.shutdownNow()
+        }
     }
 
     private fun HttpExchange.reply(content: ByteArray) {
@@ -68,6 +74,39 @@ class JellyfinHlsBufferTest {
             assertNull(requests.poll(100, TimeUnit.MILLISECONDS))
             assertArrayEquals(segment + segment, parts[1].readBytes())
             assertEquals("/3.ts", requests.poll(3, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun `stalled bodies and headers retry before returning incomplete video`() {
+        val blocked = CountDownLatch(1)
+        val bodies = AtomicInteger()
+        val headers = AtomicInteger()
+        val data = ByteArray(376) { 0x47 }
+        movie({ exchange ->
+            when (exchange.requestURI.path) {
+                "/main.m3u8" -> exchange.reply(playlist)
+                "/1.ts" -> if (bodies.incrementAndGet() == 1) {
+                    // Even a whole TS packet is unusable when a chunked response stalls.
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.write(data, 0, 188)
+                    exchange.responseBody.flush()
+                    blocked.await(15, TimeUnit.SECONDS)
+                } else exchange.reply(data)
+                "/2.ts" -> if (headers.incrementAndGet() == 1) {
+                    blocked.await(15, TimeUnit.SECONDS)
+                } else exchange.reply(data)
+                else -> exchange.reply(data)
+            }
+        }) { proxy ->
+            try {
+                val parts = URI(proxy.url).toURL().readText().lines().filter { it.startsWith("http") }
+                for (url in parts.take(3)) {
+                    val response = URI(url).toURL().openConnection().apply { readTimeout = 7500 }
+                    assertArrayEquals(data, response.getInputStream().use { it.readBytes() })
+                }
+                assertEquals(2, bodies.get())
+                assertEquals(2, headers.get())
+            } finally { blocked.countDown() }
         }
     }
 
