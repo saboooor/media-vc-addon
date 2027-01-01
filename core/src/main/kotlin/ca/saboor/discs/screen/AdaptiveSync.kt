@@ -82,12 +82,21 @@ internal class ViewerLead(private val config: AdaptiveSync) {
     private var lastReport: Long? = null
     private var slow = 0
     private var stable = 0
-    private var skipNext = false
+    private var previousMargin = TARGET_MS
+    private var share = 1.0
+    private var skip = 0.0
+    private var goodReports = 0
+    private var missingReports = 0
+    private val draining get() = share < 1.0 && previousMargin < -LATE_MS
 
     @Synchronized fun acceptPicture(): Boolean {
-        val accept = !reduceFps || !skipNext
-        skipNext = reduceFps && accept
-        return accept
+        // Only independent pictures reach this method. Spread omissions across
+        // the stream and give a backed-up connection room to drain.
+        val rate = minOf(if (reduceFps) 0.5 else 1.0, if (draining) share / 2 else share)
+        skip += 1.0 - rate
+        if (skip < 1.0) return true
+        skip -= 1.0
+        return false
     }
 
     @Synchronized fun resetTiming() {
@@ -95,24 +104,39 @@ internal class ViewerLead(private val config: AdaptiveSync) {
         // if this listener lost their voice signal before the seek.
         if (lead == 0) lead = config.initial
         lastReport = null
-        skipNext = false
+        resetSamples()
+    }
+
+    private fun resetSamples() {
+        previousMargin = TARGET_MS
+        skip = 0.0
+        goodReports = 0
+        missingReports = 0
     }
 
     @Synchronized fun report(headroomMs: Int, overloaded: Boolean, now: Long) {
-        if (lastReport?.let { now - it < 1_000_000_000L } == true) return
+        val elapsedMs = lastReport?.let { (now - it) / 1_000_000L } ?: REPORT_MS
+        if (elapsedMs < REPORT_MS / 2) return
         lastReport = now
         if (headroomMs == Int.MIN_VALUE) {
+            // Past two seconds of backlog the companion cannot identify the voice
+            // clock. Allow a bounded drain before falling back to untimed video.
+            if (draining && ++missingReports < MAX_MISSING_REPORTS) return
             // No voice clock, e.g. the player walked out of speaker range.
             lead = 0
             reduceFps = false
             slow = 0
             stable = 0
+            share = 1.0
+            resetSamples()
             return
         }
+        missingReports = 0
+        adjustRate(headroomMs, elapsedMs, overloaded)
         lead = when {
             lead == 0 -> config.initial
-            headroomMs < 35 -> lead + (65 - headroomMs).coerceAtMost(100)
-            headroomMs > 110 -> lead - 15
+            headroomMs < LOW_MS -> lead + (TARGET_MS - headroomMs).coerceAtMost(LATE_MS)
+            headroomMs > 110 && share == 1.0 -> lead - 15
             else -> lead
         }.coerceIn(config.minimum, config.maximum)
         if (overloaded) {
@@ -122,5 +146,40 @@ internal class ViewerLead(private val config: AdaptiveSync) {
             slow = 0
             if (++stable >= 4) reduceFps = false
         }
+    }
+
+    private fun adjustRate(headroomMs: Int, elapsedMs: Long, overloaded: Boolean) {
+        // If pictures get later despite more lead, estimate the unsustainable
+        // fraction from the margin lost during the last reporting window.
+        val loss = previousMargin - headroomMs
+        val falling = headroomMs < -LATE_MS || (previousMargin < LOW_MS && headroomMs < LOW_MS) ||
+            (share < 1.0 && loss > LOW_MS)
+        if (falling && loss > JITTER_MS) {
+            // While draining, older full-rate packets may still be arriving.
+            // Refine the ceiling without multiplying the same loss in twice.
+            val estimate = if (draining) {
+                1.0 - loss.toDouble() / elapsedMs
+            } else {
+                val deficit = maxOf(TARGET_MS - headroomMs, loss)
+                share * (1.0 - deficit.toDouble() / elapsedMs)
+            }
+            share = estimate.coerceIn(MIN_SHARE, share)
+            goodReports = 0
+        } else if (!overloaded && (headroomMs > TARGET_MS || (lead == config.maximum && loss <= JITTER_MS))) {
+            // A low configured lead may never reach the normal target.
+            if (++goodReports >= 4) share = minOf(1.0, share + 0.02)
+        } else goodReports = 0
+        previousMargin = headroomMs
+    }
+
+    private companion object {
+        // AdaptiveBuffer samples arrival times before intentional buffering.
+        const val REPORT_MS = 2000L
+        const val JITTER_MS = 10
+        const val LOW_MS = 35
+        const val TARGET_MS = 65
+        const val LATE_MS = 100
+        const val MAX_MISSING_REPORTS = 8
+        const val MIN_SHARE = 0.2
     }
 }

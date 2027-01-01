@@ -146,6 +146,62 @@ class AdaptiveSyncTest {
         assertTrue(List(4) { viewer.acceptPicture() }.all { it })
     }
 
+    @Test fun `a congested viewer drains its backlog then probes for spare bandwidth`() {
+        val other = ViewerLead(config)
+        viewer.report(-480, false, 0)
+        assertTrue((1..100).count { viewer.acceptPicture() } in 36..37)
+        assertTrue((1..100).all { other.acceptPicture() })
+        assertFalse(viewer.reduceFps) // No decoder overload.
+
+        viewer.report(-778, false, 2 * second)
+        viewer.report(218, false, 4 * second)
+        assertTrue((1..100).count { viewer.acceptPicture() } in 72..73)
+        repeat(20) { viewer.report(218, false, (6 + it * 2) * second) }
+        assertTrue((1..100).all { viewer.acceptPicture() })
+    }
+
+    @Test fun `a partial window at the start of congestion can underestimate the drop`() {
+        viewer.report(105, false, 0)
+        viewer.report(-300, false, 2 * second)
+        viewer.report(-1200, false, 4 * second)
+        viewer.report(230, false, 6 * second)
+        assertTrue((1..100).count { viewer.acceptPicture() } in 54..56)
+    }
+
+    @Test fun `absorb jitter with lead before reducing the picture rate`() {
+        viewer.report(-18, false, 0)
+        assertTrue((1..100).all { viewer.acceptPicture() })
+        viewer.report(-31, false, 2 * second)
+        assertTrue((1..100).count { viewer.acceptPicture() } in 95..96)
+        viewer.resetTiming()
+        assertTrue(viewer.acceptPicture())
+        assertTrue((1..100).count { viewer.acceptPicture() } in 95..96)
+    }
+
+    @Test fun `a low fixed lead with ordinary jitter does not ratchet down the picture rate`() {
+        val short = ViewerLead(AdaptiveSync(true, 40, 40, 40))
+        repeat(30) { short.report(8 + it % 4, false, it * 2 * second) }
+        assertTrue((1..100).all { short.acceptPicture() })
+        short.report(-350, false, 60 * second)
+        assertFalse((1..100).all { short.acceptPicture() })
+        repeat(20) { short.report(8 + it % 4, false, (31 + it) * 2 * second) }
+        assertTrue((1..100).all { short.acceptPicture() })
+    }
+
+    @Test fun `an overflowing connection can regain its clock but lost voice still times out`() {
+        viewer.report(-1700, false, 0)
+        repeat(6) { viewer.report(Int.MIN_VALUE, false, (it + 1) * 2 * second) }
+        assertTrue(viewer.lead > 0)
+        assertTrue((1..100).count { viewer.acceptPicture() } in 9..11)
+        viewer.report(115, false, 14 * second)
+        assertTrue((1..100).count { viewer.acceptPicture() } in 19..21)
+
+        viewer.report(-1800, false, 16 * second)
+        repeat(8) { viewer.report(Int.MIN_VALUE, false, (it + 9) * 2 * second) }
+        assertEquals(0, viewer.lead)
+        assertTrue((1..100).all { viewer.acceptPicture() })
+    }
+
     @Test fun `only opted in clients get the extra lead field`() {
         val source = UUID(1, 2)
         val clock = VideoTiming(222, listOf(source), 210)
