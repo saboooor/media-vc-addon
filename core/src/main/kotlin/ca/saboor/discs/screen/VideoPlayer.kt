@@ -434,6 +434,12 @@ class VideoPlayer(
                 }
             }
 
+            // The first blank tile builds the server's map palette. Do that on this
+            // IO worker while FFmpeg opens the playlist, before voice playback starts.
+            if (preferPlaylist && getNearbyPlayers().any { !companionRgb || !canSendRgb(it) }) {
+                blankTile
+            }
+
             val input = proc.inputStream
             // Probing/decoder initialization may block before showinfo reports the first size.
             // Include that wait in recovery instead of leaving a silent black screen forever.
