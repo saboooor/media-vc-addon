@@ -170,11 +170,17 @@ class PlaybackControls(
     internal val awaitingAudio: Boolean get() = !paused && transmission == null
 
     internal fun videoTiming(videoMs: Long, sources: List<java.util.UUID>): ca.saboor.discs.screen.VideoTiming? {
-        val audio = transmission ?: return null
         if (sources.isEmpty() || paused) return null
-        val offset = (videoMs - audio.positionMs) / audio.rate
+        val audio = transmission
+        // The first voice packet starts at sequence zero. After a seek or
+        // pause the sequence must come from a real transmission again.
+        val opening = if (audio != null) 0 else {
+            if (sentAudioMs != 0L || players.isEmpty()) return null
+            videoPreroll.openingMs() ?: return null
+        }
+        val offset = (videoMs - (audio?.positionMs ?: initialPositionMs)) / (audio?.rate ?: playbackRate)
         if (!offset.isFinite() || kotlin.math.abs(offset) > 1000) return null
-        return ca.saboor.discs.screen.VideoTiming(audio.sequence * 20 + offset.toLong(), sources, offset.toInt())
+        return ca.saboor.discs.screen.VideoTiming((audio?.sequence ?: 0L) * 20 + offset.toLong(), sources, opening + offset.toInt())
     }
 
     @Synchronized internal fun frameSent(player: AudioPlayer, timecodeMs: Long, sequence: Long = 0) {

@@ -41,6 +41,30 @@ class AdaptiveSyncTest {
         assertFalse(gate.waiting(14 * second))
     }
 
+    @Test fun `the opening lead runs once after both buffers fill and stays inside the original timeout`() {
+        var audioReady = false
+        val gate = VideoPreroll { audioReady }
+        gate.begin(0)
+        val ticket = gate.ticket()
+        gate.allowJellyfinStartup(ticket, 0)
+        gate.requestLead(ticket, 200)
+        gate.ready(ticket)
+        assertTrue(gate.waiting(second))
+        assertNull(gate.openingMs(second))
+        audioReady = true
+        val late = 10 * second - 120_000_000L
+        assertTrue(gate.waiting(late))
+        assertEquals(120, gate.openingMs(late))
+        gate.allowJellyfinStartup(ticket, late)
+        assertEquals(20, gate.openingMs(late + 100_000_000L))
+        assertFalse(gate.waiting(10 * second))
+        assertNull(gate.openingMs(10 * second))
+        gate.begin(11 * second)
+        gate.requestLead(ticket, 200)
+        gate.ready(gate.ticket())
+        assertFalse(gate.waiting(11 * second))
+    }
+
     @Test fun `cold Jellyfin startup is bounded from the initial request even across retries`() {
         val gate = VideoPreroll()
         gate.begin(second)
