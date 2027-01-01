@@ -70,6 +70,26 @@ class VideoPlaybackJobsTest {
         assertEquals(emptyList<String>(), events)
     }
 
+    @Test fun `stopping during a seek releases the remote session once after proxy cleanup`() {
+        jobs.restart {
+            try { awaitCancellation() } finally { events += "proxy closed" }
+        }
+        dispatcher.drain()
+        jobs.restart { events += "replacement" }
+        jobs.stop { events += "session stopped" }
+        jobs.stop { events += "duplicate stop" }
+        assertTrue(events.isEmpty())
+        dispatcher.drain()
+        assertEquals(listOf("proxy closed", "session stopped"), events)
+    }
+
+    @Test fun `finishing a completed decoder can still release its session`() {
+        jobs.restart { events += "playing" }
+        dispatcher.drain()
+        jobs.stop { events += "session stopped" }
+        assertEquals(listOf("playing", "finished", "session stopped"), events)
+    }
+
     @Test fun `stop cancels a pending restart without reviving the previous player`() {
         jobs.restart {
             try { awaitCancellation() } finally { events += "released" }

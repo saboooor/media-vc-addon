@@ -6,6 +6,31 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 
 class JellyfinClientTest {
+    @Test fun `stopping one playlist only releases its own authenticated play session`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val received = java.util.concurrent.CompletableFuture<List<String>>()
+        server.createContext("/jf/Videos/ActiveEncodings") { exchange ->
+            exchange.use {
+                received.complete(listOf(it.requestMethod, it.requestURI.rawQuery, it.requestHeaders.getFirst("Authorization")))
+                it.sendResponseHeaders(204, -1)
+            }
+        }
+        server.start()
+        try {
+            val session = JellyfinClient.Session("http://127.0.0.1:${server.address.port}/jf/", "user", "secret", "device")
+            val client = JellyfinClient()
+            val first = client.cappedVideoPlaylist(session, "a".repeat(32), 480)
+            val second = client.cappedVideoPlaylist(session, "a".repeat(32), 480)
+            val id = first.url.substringAfter("playSessionId=")
+            assertDoesNotThrow { java.util.UUID.fromString(id) }
+            assertFalse(second.url.contains(id))
+            first.stop()
+            assertEquals(listOf("DELETE", "deviceId=device&playSessionId=$id",
+                JellyfinClient.authorization(session.deviceId, session.token)),
+                received.get(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally { server.stop(0) }
+    }
+
     @Test fun `library lists shows instead of episodes and episodes are scoped ordered and paginated`() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val seriesId = "0123456789abcdef0123456789abcdef"

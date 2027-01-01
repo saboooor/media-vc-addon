@@ -88,9 +88,21 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
     // Each segment is a separate HTTP response. A slow viewer or a paused decoder no
     // longer has to keep a progressive transcode connection alive for an entire movie.
     // Jellyfin seeks by segment number and rejects startTimeTicks on segment requests.
-    internal fun cappedVideoPlaylistUrl(session: Session, itemId: String, maxHeight: Int): String =
-        session.baseUrl + "Videos/${mediaId(itemId)}/main.m3u8?segmentContainer=ts&segmentLength=$VIDEO_SEGMENT_SECONDS" +
-            cappedVideoOptions(maxHeight) + "&playSessionId=${UUID.randomUUID()}"
+    internal class VideoPlaylist(val url: String, val stop: () -> Unit)
+
+    internal fun cappedVideoPlaylist(session: Session, itemId: String, maxHeight: Int): VideoPlaylist {
+        val playSessionId = UUID.randomUUID()
+        val url = session.baseUrl + "Videos/${mediaId(itemId)}/main.m3u8?segmentContainer=ts&segmentLength=$VIDEO_SEGMENT_SECONDS" +
+            cappedVideoOptions(maxHeight) + "&playSessionId=$playSessionId"
+        // Scope cleanup to this playlist. Other screens and the voice stream can share the same device.
+        val stopUrl = session.baseUrl + "Videos/ActiveEncodings?deviceId=${encode(session.deviceId)}&playSessionId=$playSessionId"
+        val stop = HttpRequest.newBuilder(URI.create(stopUrl)).timeout(Duration.ofSeconds(5))
+            .header("Authorization", authorization(session.deviceId, session.token)).DELETE().build()
+        return VideoPlaylist(url) {
+            // Best effort. An offline server must not stall the Minecraft thread on stop.
+            http.sendAsync(stop, HttpResponse.BodyHandlers.discarding())
+        }
+    }
 
     /** Progressive fallback for servers that cannot deliver HLS. */
     fun cappedVideoStreamUrl(session: Session, itemId: String, maxHeight: Int, startPositionMs: Long = 0): String {
