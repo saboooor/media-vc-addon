@@ -3,6 +3,7 @@ package ca.saboor.discs.jellyfin
 import ca.saboor.discs.PlaybackControls
 import java.io.EOFException
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -139,6 +140,40 @@ class JellyfinTranscodedTrackTest {
         val track = JellyfinTranscodedTrack(Response(10), 120_000, { at -> resumed.add(at); Response(10) })
         play(track, expectError = true)
         assertEquals(listOf(200L, 400L, 600L), resumed)
+    }
+
+    @Test fun `a linked movie waits through a short first response and releases both full and final queues`() {
+        for (frames in listOf(120, 300)) {
+            val manager = DefaultAudioPlayerManager()
+            val player = manager.createPlayer()
+            val controls = PlaybackControls()
+            val gate = controls.videoPreroll
+            val resume = CountDownLatch(1)
+            val track = JellyfinTranscodedTrack(Response(1), (frames + 1) * 20L, {
+                check(resume.await(5, TimeUnit.SECONDS))
+                Response(frames)
+            })
+            try {
+                gate.begin()
+                gate.allowJellyfinStartup(gate.ticket())
+                player.setFrameBufferDuration(JellyfinTranscodedTrack.BUFFER_MS)
+                player.playTrack(track)
+                controls.attach(player)
+                gate.ready(gate.ticket())
+                assertTrue(gate.waiting())
+                resume.countDown()
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (gate.waiting() && System.nanoTime() < deadline) Thread.sleep(2)
+                assertFalse(gate.waiting())
+                assertFalse(track.priming)
+                assertEquals(0L, player.provide().timecode)
+            } finally {
+                resume.countDown()
+                controls.detach(player)
+                player.destroy()
+                manager.shutdown()
+            }
+        }
     }
 
     @Test fun `a stalled movie header can restart at the same timestamp within the retry budget`() {

@@ -3,14 +3,16 @@ package ca.saboor.discs.screen
 import java.util.concurrent.atomic.AtomicLong
 
 /** A bounded start gate. An old decoder must never unblock a subsequent seek. */
-class VideoPreroll {
+class VideoPreroll(private val audioReady: () -> Boolean = { true }) {
     private val generation = AtomicLong()
-    @Volatile private var deadline = 0L
+    private var deadline = 0L
+    private var videoReady = false
     private var started = 0L
 
     @Synchronized fun begin(now: Long = System.nanoTime()) {
         generation.incrementAndGet()
         started = now
+        videoReady = false
         deadline = now + 500_000_000L
     }
 
@@ -21,10 +23,15 @@ class VideoPreroll {
     }
 
     fun ticket() = generation.get()
-    fun waiting(now: Long = System.nanoTime()) = deadline != 0L && now < deadline
+    @Synchronized fun waiting(now: Long = System.nanoTime()): Boolean {
+        if (deadline == 0L || now >= deadline) return false
+        if (!videoReady || !audioReady()) return true
+        deadline = 0L // A later language change must not reopen the startup gate.
+        return false
+    }
 
     @Synchronized fun ready(ticket: Long) {
-        if (ticket == generation.get()) deadline = 0
+        if (ticket == generation.get()) videoReady = true
     }
 }
 
