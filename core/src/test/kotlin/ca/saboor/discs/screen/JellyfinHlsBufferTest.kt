@@ -41,7 +41,7 @@ class JellyfinHlsBufferTest {
         responseBody.write(content)
     }
 
-    private val playlist = ("#EXTM3U\n" + (0..4).joinToString("") { "#EXTINF:3,\n$it.ts?session=private\n" } +
+    private val playlist = ("#EXTM3U\n" + (0..7).joinToString("") { "#EXTINF:3,\n$it.ts?session=private\n" } +
         "#EXT-X-ENDLIST\n").encodeToByteArray()
 
     @Test fun `retries short and temporarily unavailable segments before serving, reading only two ahead`() {
@@ -110,6 +110,7 @@ class JellyfinHlsBufferTest {
         val blocked = CountDownLatch(1)
         val bodies = AtomicInteger()
         val headers = AtomicInteger()
+        val prefetched = LinkedBlockingQueue<String>()
         val data = ByteArray(376) { 0x47 }
         movie({ exchange ->
             when (exchange.requestURI.path) {
@@ -124,7 +125,10 @@ class JellyfinHlsBufferTest {
                 "/2.ts" -> if (headers.incrementAndGet() == 1) {
                     blocked.await(15, TimeUnit.SECONDS)
                 } else exchange.reply(data)
-                else -> exchange.reply(data)
+                else -> {
+                    prefetched.add(exchange.requestURI.path)
+                    exchange.reply(data)
+                }
             }
         }) { proxy ->
             try {
@@ -135,6 +139,11 @@ class JellyfinHlsBufferTest {
                 }
                 assertEquals(2, bodies.get())
                 assertEquals(2, headers.get())
+                // Slow reads expand the window to four ahead of segment 2 and no further.
+                for (number in listOf(0, 3, 4, 5, 6)) {
+                    assertEquals("/$number.ts", prefetched.poll(2, TimeUnit.SECONDS))
+                }
+                assertNull(prefetched.poll(100, TimeUnit.MILLISECONDS))
             } finally { blocked.countDown() }
         }
     }
