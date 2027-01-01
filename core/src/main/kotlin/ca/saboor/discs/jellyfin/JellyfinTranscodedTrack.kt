@@ -7,8 +7,11 @@ import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicReference
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.format.StandardAudioDataFormats
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.DelegatedAudioTrack
@@ -73,40 +76,39 @@ internal class JellyfinTranscodedTrack(
         executor.executeProcessingLoop({
             var source = initial
             val recovery = PlaybackRecoveryPolicy()
-            var offset = 0L
+            val audio = PartBuffer(executor.audioBuffer, userData as? PlaybackControls) { end ->
+                // An early disconnect can leave just a handful of playable frames.
+                if (priming && (end >= BUFFER_MS || executor.audioBuffer.remainingCapacity == 0)) priming = false
+                val requested = selectedAudioTrack
+                if (language != requested) {
+                    // Probe before closing the current stream. Switching back while
+                    // Jellyfin prepares the new track can then keep the old one.
+                    val replacement = try {
+                        load(position(end), requested)
+                    } catch (e: FriendlyException) {
+                        if (e.wasCancelled()) throw e
+                        // The existing stream is still readable. A second selection
+                        // made during the probe must survive its predecessor's failure.
+                        if (selection.compareAndSet(requested, language))
+                            logger.warn("Jellyfin audio track unavailable, keeping the current language")
+                        return@PartBuffer
+                    }
+                    if (selectedAudioTrack == requested) throw LanguageChange(replacement, requested)
+                }
+            }
             while (true) {
                 if (Thread.interrupted()) throw InterruptedException()
-                val audio = PartBuffer(executor.audioBuffer, offset) { end ->
-                    // An early disconnect can leave just a handful of playable frames.
-                    if (priming && (end >= BUFFER_MS || executor.audioBuffer.remainingCapacity == 0)) priming = false
-                    val requested = selectedAudioTrack
-                    if (language != requested) {
-                        // Probe before closing the current stream. Switching back while
-                        // Jellyfin prepares the new track can then keep the old one.
-                        val replacement = try {
-                            load(position(end), requested)
-                        } catch (e: FriendlyException) {
-                            if (e.wasCancelled()) throw e
-                            // The existing stream is still readable. A second selection
-                            // made during the probe must survive its predecessor's failure.
-                            if (selection.compareAndSet(requested, language))
-                                logger.warn("Jellyfin audio track unavailable, keeping the current language")
-                            return@PartBuffer
-                        }
-                        if (selectedAudioTrack == requested) throw LanguageChange(replacement, requested)
-                    }
-                }
+                val offset = audio.beginPart()
                 try {
                     processDelegate(source, PartExecutor(source, executor, audio))
-                    if (audio.nextMs == offset) break
+                    if (audio.decodedEndMs == offset) break
                 } catch (change: LanguageChange) {
                     language = change.language
                     source = change.track
-                    offset = audio.nextMs
                     continue
                 } catch (e: Exception) {
                     if (Thread.currentThread().isInterrupted) throw e
-                    val started = audio.nextMs > offset
+                    val started = audio.decodedEndMs > offset
                     val interrupted = generateSequence<Throwable>(e) { it.cause }.any {
                         it is InterruptedMovieStream || started &&
                             (it is EOFException || it is SocketException || it is SocketTimeoutException)
@@ -114,14 +116,14 @@ internal class JellyfinTranscodedTrack(
                     if (!interrupted) throw e
                 }
                 if (Thread.interrupted()) throw InterruptedException()
-                val next = position(audio.nextMs)
-                if (!PlaybackRecoveryPolicy.endedEarly(durationMs, next)) break
-                check(recovery.allow(audio.nextMs - offset)) { "Jellyfin audio repeatedly ended before the movie" }
+                if (!PlaybackRecoveryPolicy.endedEarly(durationMs, position(audio.decodedEndMs))) break
+                check(recovery.allow(audio.decodedEndMs - offset)) { "Jellyfin audio repeatedly ended before the movie" }
+                val next = position(audio.queuedEndMs)
                 logger.warn("Jellyfin audio ended early, resuming at ${next}ms (attempt ${recovery.attempts}/3)")
                 language = selectedAudioTrack
                 source = load(next, language)
-                offset = audio.nextMs
             }
+            audio.flushTail()
             priming = false // A short final part must drain even if the queue never filled.
         }, null)
     }
@@ -150,18 +152,66 @@ private fun FriendlyException.wasCancelled() = Thread.currentThread().isInterrup
 // Anchor each response to the next queued timestamp, keeping relative timing.
 private class PartBuffer(
     private val output: AudioFrameBuffer,
-    private val offset: Long,
+    private val controls: PlaybackControls?,
     private val onQueued: (Long) -> Unit,
 ) : AudioFrameBuffer by output {
+    private var offset = 0L
     private var origin: Long? = null
-    var nextMs = offset
+    private var tail: AudioFrame? = null
+    // Reopen at the first sample the player has not received. The pending
+    // frame still counts toward the duration when deciding if the movie ended.
+    val queuedEndMs get() = tail?.timecode ?: decodedEndMs
+    var decodedEndMs = 0L
         private set
+
+    fun beginPart(): Long {
+        origin = null
+        offset = queuedEndMs
+        decodedEndMs = offset
+        return offset
+    }
+
+    fun flushTail() {
+        tail?.let(output::consume)
+        tail = null
+    }
+
     override fun consume(frame: AudioFrame) {
+        val previous = tail
+        val overlap = origin == null && previous != null
         val first = origin ?: frame.timecode.also { origin = it }
         val time = offset + (frame.timecode - first)
-        output.consume(if (time == frame.timecode) frame else ImmutableAudioFrame(time, frame.data, frame.volume, frame.format))
-        nextMs = time + frame.format.frameDuration()
-        onQueued(nextMs)
+        if (overlap) {
+            output.consume(join(previous, frame))
+            tail = null
+        } else {
+            flushTail()
+            val timed = if (time == frame.timecode && frame is ImmutableAudioFrame) frame
+                else ImmutableAudioFrame(time, frame.data, frame.volume, frame.format)
+            // Retain one 20 ms frame so a new decoder can overlap its priming
+            // silence. A timescale filter owns a separate source sample clock.
+            if (controls?.usesTimescale == false && frame.format == StandardAudioDataFormats.DISCORD_PCM_S16_LE &&
+                frame.dataLength == frame.format.expectedChunkSize()) tail = timed
+            else output.consume(timed)
+        }
+        decodedEndMs = time + frame.format.frameDuration()
+        onQueued(queuedEndMs)
+    }
+
+    private fun join(before: AudioFrame, after: AudioFrame): AudioFrame {
+        if (after.format != before.format || after.dataLength != before.dataLength) return before
+        val data = before.data.copyOf()
+        val oldSamples = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        val newSamples = ByteBuffer.wrap(after.data).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        // Keep the first half while Opus warms up, then fade both channels
+        // together over the second half without changing the sample count.
+        val start = before.format.chunkSampleCount / 2
+        val length = before.format.chunkSampleCount - start - 1
+        for (i in start * 2 until oldSamples.limit()) {
+            val weight = i / 2 - start
+            oldSamples.put(i, ((oldSamples[i] * (length - weight) + newSamples[i] * weight) / length).toShort())
+        }
+        return ImmutableAudioFrame(before.timecode, data, after.volume, after.format)
     }
 }
 

@@ -1,12 +1,16 @@
 package ca.saboor.discs.jellyfin
 
 import ca.saboor.discs.PlaybackControls
+import ca.saboor.discs.audio.AudioFilterConfig
 import java.io.EOFException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.format.StandardAudioDataFormats
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.AudioPlayer
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.event.AudioEventAdapter
@@ -18,13 +22,14 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playb
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 
 class JellyfinTranscodedTrackTest {
-    private class Response(val frames: Int, val error: Exception? = null, val firstMs: Long = 0) :
+    private class Response(val frames: Int, val error: Exception? = null, val firstMs: Long = 0,
+        val data: ByteArray = byteArrayOf(1)) :
         BaseAudioTrack(AudioTrackInfo("Movie", "", 0, "audio", true, null)) {
         override fun process(executor: LocalAudioTrackExecutor) {
             val format = executor.processingContext.outputFormat
             executor.executeProcessingLoop({
                 repeat(frames) { n ->
-                    executor.audioBuffer.consume(ImmutableAudioFrame(firstMs + n * format.frameDuration(), byteArrayOf(1), 100, format))
+                    executor.audioBuffer.consume(ImmutableAudioFrame(firstMs + n * format.frameDuration(), data, 100, format))
                 }
                 if (error != null) throw error
             }, null)
@@ -34,9 +39,11 @@ class JellyfinTranscodedTrackTest {
     private fun play(
         track: JellyfinTranscodedTrack,
         expectError: Boolean = false,
+        pcm: MutableList<ByteArray>? = null,
         onFirstFrame: ((AudioPlayer) -> Unit)? = null,
     ): List<Long> {
         val manager = DefaultAudioPlayerManager()
+        if (pcm != null) manager.configuration.outputFormat = StandardAudioDataFormats.DISCORD_PCM_S16_LE
         val player = manager.createPlayer()
         player.setFrameBufferDuration(JellyfinTranscodedTrack.BUFFER_MS)
         val errors = ConcurrentLinkedQueue<FriendlyException>()
@@ -53,6 +60,7 @@ class JellyfinTranscodedTrackTest {
                 val frame = player.provide()
                 if (frame != null) {
                     if (frames.isEmpty()) onFirstFrame?.invoke(player)
+                    pcm?.add(frame.data)
                     frames.add(frame.timecode)
                 } else Thread.sleep(2)
             }
@@ -63,6 +71,70 @@ class JellyfinTranscodedTrackTest {
             player.destroy()
             manager.shutdown()
         }
+    }
+
+    @Test fun `a movie reconnect blends the last stereo frame once and drains the final frame`() {
+        fun stereo(sample: Int) = ByteBuffer.allocate(3840).order(ByteOrder.LITTLE_ENDIAN).apply {
+            repeat(960) { putShort(sample.toShort()); putShort((-sample).toShort()) }
+        }.array()
+        val before = stereo(12_000)
+        val after = stereo(-12_000)
+        val resumed = mutableListOf<Long>()
+        val track = JellyfinTranscodedTrack(Response(150, data = before), 6_000, { at ->
+            resumed.add(at)
+            if (resumed.size == 1) Response(0, InterruptedMovieStream())
+            else Response(151, firstMs = 20, data = after)
+        })
+        track.userData = PlaybackControls()
+        val pcm = mutableListOf<ByteArray>()
+        val frames = play(track, pcm = pcm)
+        assertEquals(listOf(2980L, 2980L), resumed)
+        assertEquals((0L until 6000L step 20).toList(), frames)
+        assertArrayEquals(stereo(12_000), pcm[148])
+        val join = ByteBuffer.wrap(pcm[149]).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+        assertEquals(12_000, join[0].toInt())
+        assertEquals(-12_000, join[1].toInt())
+        assertEquals(12_000, join[960].toInt())
+        assertTrue(join[1440].toInt() in -30..0)
+        assertEquals(-12_000, join[1918].toInt())
+        assertEquals(12_000, join[1919].toInt())
+        assertTrue((2..1918 step 2).all { join[it] <= join[it - 2] && join[it] == (-join[it + 1]).toShort() })
+        assertArrayEquals(stereo(-12_000), pcm[150])
+        assertArrayEquals(stereo(-12_000), pcm.last())
+    }
+
+    @Test fun `a stereo language switch overlaps one frame without repeating its timecode`() {
+        val selected = JellyfinClient.AudioTrack(2, "German", "deu", false, "item")
+        val before = ByteArray(3840) { 1 }
+        val after = ByteArray(3840) { 2 }
+        var switchAt = -1L
+        val track = JellyfinTranscodedTrack(Response(600, data = before), 12_000, { error("Lost selection") },
+            reloadAudio = { at, language ->
+                check(language == selected)
+                switchAt = at
+                Response((12_000 - at.toInt()) / 20, data = after)
+            })
+        track.userData = PlaybackControls()
+        val pcm = mutableListOf<ByteArray>()
+        val frames = play(track, pcm = pcm) { assertTrue(track.queueLanguage(selected, 0)) }
+        assertEquals((0L until 12_000L step 20).toList(), frames)
+        val join = pcm[frames.indexOf(switchAt)]
+        assertEquals(1, join.first().toInt())
+        assertEquals(2, join.last().toInt())
+        assertArrayEquals(after, pcm.last())
+    }
+
+    @Test fun `a tempo filter keeps its own sample clock on movie reconnect`() {
+        val resumed = mutableListOf<Long>()
+        val frame = ByteArray(3840)
+        val track = JellyfinTranscodedTrack(Response(150, data = frame), 6_000, { at ->
+            resumed.add(at)
+            Response(150, data = frame)
+        })
+        track.userData = PlaybackControls(initialFilterConfig = AudioFilterConfig(tempo = 1.25))
+        val frames = play(track, pcm = mutableListOf())
+        assertEquals(listOf(3000L), resumed)
+        assertEquals((0L until 6000L step 20).toList(), frames)
     }
 
     @Test fun `Opus responses timestamped at the end of each frame never add gaps on reconnect`() {
