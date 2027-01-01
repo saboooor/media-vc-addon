@@ -233,7 +233,7 @@ class PlasmoAudioPlayerManager : PluginKoinComponent {
     ): AudioPlayer {
         val player = manager.createPlayer()
         // Allow a Jellyfin audio transcode to reopen while queued voice frames play.
-        player.setFrameBufferDuration(if (track is JellyfinTranscodedTrack) 2000 else 500)
+        player.setFrameBufferDuration(if (track is JellyfinTranscodedTrack) JellyfinTranscodedTrack.BUFFER_MS else 500)
         player.addListener(object : AudioEventAdapter() {
             override fun onTrackException(player: AudioPlayer, track: AudioTrack, exception: FriendlyException) {
                 controls?.fail(PlaybackFailure.message(exception, "Audio stream failed"))
