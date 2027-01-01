@@ -78,6 +78,8 @@ class JellyfinAudioTrackSelectionTest {
         val source = JellyfinAudioSourceManager(library)
         val player = manager.createPlayer()
         val controls = PlaybackControls(initialVolume = 65)
+        val videoSeeks = mutableListOf<Long>()
+        controls.onSeek = { videoSeeks.add(it) }
         try {
             val session = JellyfinClient.Session("http://127.0.0.1:${server.address.port}/", id, "private-token", "device")
             val connection = library.connect(UUID.randomUUID(), session)
@@ -91,6 +93,11 @@ class JellyfinAudioTrackSelectionTest {
             assertTrue(controls.selectJellyfinAudioTrack(tracks.last()))
             assertEquals(4, controls.selectedJellyfinAudioTrack)
             assertEquals(50_000L, controls.position)
+            assertNull(controls.transmittedPositionMs)
+            assertEquals(listOf(50_000L), videoSeeks)
+            val selected = player.playingTrack
+            assertTrue(controls.selectJellyfinAudioTrack(tracks.last()))
+            assertSame(selected, player.playingTrack)
             assertEquals(65, player.volume)
             assertTrue(player.isPaused)
             val clone = player.playingTrack.makeClone() as JellyfinTranscodedTrack
@@ -110,6 +117,7 @@ class JellyfinAudioTrackSelectionTest {
             assertTrue(controls.selectJellyfinAudioTrack(null))
             assertNull(controls.selectedJellyfinAudioTrack)
             assertEquals(60_000L, controls.position)
+            assertEquals(listOf(50_000L, 60_000L), videoSeeks)
         } finally {
             controls.detach(player)
             player.destroy()
