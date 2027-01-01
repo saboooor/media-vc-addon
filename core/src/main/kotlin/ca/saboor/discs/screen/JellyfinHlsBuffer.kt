@@ -53,7 +53,14 @@ internal class JellyfinHlsBuffer(
             val last = minOf(index + readAhead, urls.lastIndex)
             window.keys.removeIf { it !in index..last }
             for (number in index..last) {
-                window.getOrPut(number) { CompletableFuture.supplyAsync({ download(urls[number]) }, reader) }
+                if (number in window) continue
+                val pending = CompletableFuture.supplyAsync({ download(urls[number]) }, reader)
+                window[number] = pending
+                // A prefetch can exhaust its retries before FFmpeg asks for it. Let
+                // the next read try again, but retain permanent HTTP rejections.
+                pending.whenComplete { _, failure ->
+                    if (failure?.cause is IOException) synchronized(this) { window.remove(number, pending) }
+                }
             }
             window.getValue(index)
         }

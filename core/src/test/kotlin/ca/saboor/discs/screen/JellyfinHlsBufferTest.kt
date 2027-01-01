@@ -77,6 +77,38 @@ class JellyfinHlsBufferTest {
         }
     }
 
+    @Test fun `failed prefetch can recover on demand without retrying rejected requests`() {
+        val failed = AtomicInteger()
+        val denied = AtomicInteger()
+        val advanced = CountDownLatch(1)
+        val segment = ByteArray(188) { 0x47 }
+        movie({ exchange ->
+            when (exchange.requestURI.path) {
+                "/main.m3u8" -> exchange.reply(playlist)
+                "/1.ts" -> if (failed.incrementAndGet() <= 3) exchange.sendResponseHeaders(503, -1)
+                    else exchange.reply(segment)
+                "/2.ts" -> {
+                    denied.incrementAndGet()
+                    exchange.sendResponseHeaders(403, -1)
+                    advanced.countDown()
+                }
+                else -> exchange.reply(segment)
+            }
+        }) { proxy ->
+            val parts = URI(proxy.url).toURL().readText().lines().filter { it.startsWith("http") }
+            assertArrayEquals(segment, URI(parts[0]).toURL().readBytes())
+            assertTrue(advanced.await(3, TimeUnit.SECONDS))
+            assertArrayEquals(segment, URI(parts[1]).toURL().readBytes())
+            assertEquals(4, failed.get())
+            repeat(2) {
+                val request = URI(parts[2]).toURL().openConnection() as HttpURLConnection
+                assertEquals(502, request.responseCode)
+                request.disconnect()
+            }
+            assertEquals(1, denied.get())
+        }
+    }
+
     @Test fun `startup waits for the first prefetched segment but does not block decoding`() {
         val allowNext = CountDownLatch(1)
         val segment = ByteArray(188) { 0x47 }
