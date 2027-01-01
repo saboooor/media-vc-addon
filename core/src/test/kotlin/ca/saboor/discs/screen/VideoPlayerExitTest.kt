@@ -44,6 +44,36 @@ exit 1
         Unit
     }
 
+    @Test fun `a watched Jellyfin seek can buffer during pause without presenting a frame`(@TempDir folder: Path) = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
+        val ffmpeg = folder.resolve("decoder").toFile()
+        ffmpeg.writeText("""#!/bin/sh
+echo "showinfo s:2x2 pts_time:0" >&2
+head -c 12 /dev/zero
+""")
+        assertTrue(ffmpeg.setExecutable(true))
+        val screen = Screen("test", "empty", "NORTH", 1, 1, emptyList(), listOf(listOf(27)))
+        val gate = VideoPreroll()
+        val done = CompletableDeferred<Unit>()
+        val player = VideoPlayer(screen, "http://example.invalid/main.m3u8?segmentContainer=ts",
+            ffmpegPath = ffmpeg.path, coroutineScope = this, preroll = gate,
+            playbackPositionMs = { if (gate.waiting()) null else 3250L },
+            sourceUrlForSeek = { error("Expected HLS") }, onCompletion = { done.complete(Unit) })
+        try {
+            player.start(0, initiallyPaused = true)
+            gate.begin()
+            player.seek(3250L)
+            withTimeout(5000) { while (gate.waiting()) delay(10) }
+            assertTrue(player.isPaused)
+            assertFalse(player.hasRenderedFrame)
+            assertFalse(done.isCompleted)
+            player.isPaused = false
+            withTimeout(5000) { done.await() }
+            assertTrue(player.hasRenderedFrame)
+            assertEquals(3250L, player.displayedPositionMs)
+        } finally { player.stop() }
+    }
+
     @Test fun `failed playlist falls back at the audio position and recovers when MKV truncates`(@TempDir folder: Path) = runBlocking {
         org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
         val calls = folder.resolve("calls").toFile()

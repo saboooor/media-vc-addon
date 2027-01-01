@@ -100,11 +100,15 @@ class VideoPlayer(
             paused.value = value
             if (value) {
                 closeCompanionOutputs()
-                // Refill from the frozen position so no pictures sent ahead are lost on resume.
                 val position = playbackPositionMs?.invoke()
-                if (adaptive && seekable() && !isCurrentlyImage && position != null &&
-                    getNearbyPlayers().any(CompanionScreens::buffered)) restartPlayback(position)
-                else if (adaptive) CompanionScreens.resetTiming(anchor)
+                if (isPlaying && adaptive && seekable() && !isCurrentlyImage && position != null &&
+                    getNearbyPlayers().any(CompanionScreens::buffered)) {
+                    // Buffered clients discard pictures sent past the pause point. Refill
+                    // from there during the pause and hold a quick resume until ready.
+                    val prime = preferPlaylist && hasFfmpeg
+                    if (prime) preroll?.begin()
+                    restartPlayback(position, primePaused = prime)
+                } else if (adaptive) CompanionScreens.resetTiming(anchor)
             }
         }
 
@@ -216,10 +220,10 @@ class VideoPlayer(
     // MKV fallback. A temporary playlist failure must not pin a movie to a broken MKV.
     private val hasPlaylist = sourceUrlForSeek != null && sourceUrl.substringBefore('?').endsWith(".m3u8", true)
 
-    private var preferPlaylist = hasPlaylist
+    @Volatile private var preferPlaylist = hasPlaylist
     private var playlistNeedsToneMapping = false
 
-    private fun restartPlayback(positionMs: Long) {
+    private fun restartPlayback(positionMs: Long, primePaused: Boolean = false) {
         val version = generation.incrementAndGet()
         val ticket = preroll?.ticket()
         if (ticket != null && hasPlaylist && hasFfmpeg) preroll.allowJellyfinStartup(ticket)
@@ -229,9 +233,12 @@ class VideoPlayer(
             isCurrentlyImage = false
             var resumePositionMs = positionMs.coerceAtLeast(0)
             val recovery = VideoRecoveryPolicy()
+            var prime = primePaused
             while (currentCoroutineContext().isActive && !stopped.get()) {
                 try {
-                    awaitResume()
+                    // Presentation still waits for resume. Never retry in the background while paused.
+                    if (!prime) awaitResume()
+                    prime = false
                     while (seekable() && getNearbyPlayers().isEmpty()) {
                         if (ticket != null) preroll.ready(ticket)
                         delay(250)
@@ -860,8 +867,9 @@ class VideoPlayer(
             val targetLead = if (hasPlaylist) minOf(lead.toLong(), (time - startMs).coerceAtLeast(0) / 2) else lead.toLong()
             // Buffered clients share one encode. Each times presentation against its own audio.
             while (generation.get() == version) {
+                awaitResume()
                 val position = playbackPositionMs?.invoke()
-                if (position == null || isPaused) {
+                if (position == null || preroll?.waiting() == true) {
                     delay(10)
                     continue
                 }
@@ -1222,7 +1230,7 @@ class VideoPlayer(
 
     fun seek(positionMs: Long) {
         if (stopped.get() || (isCurrentlyImage && (sourceUrl == fallbackImageUrl || isImageUrl(sourceUrl)))) return
-        restartPlayback(positionMs)
+        restartPlayback(positionMs, primePaused = isPaused && preferPlaylist && preroll?.waiting() == true)
     }
 
     fun stop() {
