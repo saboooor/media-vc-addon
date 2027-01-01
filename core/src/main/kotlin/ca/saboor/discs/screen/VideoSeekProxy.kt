@@ -1,5 +1,6 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.utils.cleanPlaybackDetail
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.HttpURLConnection
@@ -16,10 +17,14 @@ import java.util.concurrent.Executors
 internal class VideoSeekProxy(private val source: String, private val userAgent: String,
     private val authorization: String? = null,
     sourceHeaders: Map<String, String> = emptyMap(),
-    private val skipSegments: Int = 0
+    // Null selects the generic proxy. A zero offset still buffers capped Jellyfin video.
+    private val skipSegments: Int? = null
 ) : AutoCloseable {
     private val sourceUri = URI(source)
     private val origin = sourceUri.toURL()
+    private val jellyfin = if (skipSegments != null && authorization != null) {
+        JellyfinHlsBuffer(sourceUri, userAgent, authorization) { text, media -> rewritePlaylist(text, sourceUri, media) }
+    } else null
     private val mediaHeaders = sourceHeaders.filterKeys { it.lowercase() !in proxyHeaders }
     private val authenticated = authorization != null || mediaHeaders.keys.any {
         it.equals("Cookie", true) || it.equals("Authorization", true)
@@ -39,6 +44,11 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
     }
 
     private fun handleFetch(exchange: HttpExchange) {
+        if (jellyfin != null && exchange.requestURI.path.startsWith("$fetchPath/")) {
+            val index = exchange.requestURI.path.substringAfter("$fetchPath/").removeSuffix(".ts").toIntOrNull()
+            serveJellyfin(exchange, jellyfin, index ?: -1)
+            return
+        }
         val rawQuery = exchange.requestURI.rawQuery.orEmpty()
         val encoded = rawQuery.split('&').firstOrNull { it.startsWith("u=") }?.substringAfter('=')
         val target = encoded?.let { URLDecoder.decode(it, Charsets.UTF_8) }
@@ -57,7 +67,7 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
             exchange.close()
             return
         }
-        proxyUri(exchange, sourceUri)
+        if (jellyfin != null) serveJellyfin(exchange, jellyfin, null) else proxyUri(exchange, sourceUri)
     }
 
     // Compare the actual destination after playlist resolution and on each redirect.
@@ -68,6 +78,36 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
             url.effectivePort() == origin.effectivePort()
 
     private fun URL.effectivePort() = if (port == -1) defaultPort else port
+
+    private fun serveJellyfin(exchange: HttpExchange, buffer: JellyfinHlsBuffer, index: Int?) {
+        try {
+            val data = if (index == null) {
+                exchange.responseHeaders.set("Content-Type", "application/vnd.apple.mpegurl")
+                buffer.playlist
+            } else {
+                if (index !in buffer.urls.indices || exchange.requestMethod != "GET") {
+                    exchange.sendResponseHeaders(404, -1)
+                    return
+                }
+                exchange.responseHeaders.set("Content-Type", "video/mp2t")
+                buffer.read(index) ?: return proxyUri(exchange, buffer.urls[index])
+            }
+            if (exchange.requestMethod == "HEAD") {
+                exchange.responseHeaders.set("Content-Length", data.size.toString())
+                exchange.sendResponseHeaders(200, -1)
+            } else {
+                exchange.sendResponseHeaders(200, data.size.toLong())
+                exchange.responseBody.write(data)
+            }
+        } catch (e: Exception) {
+            if (!buffer.closed && exchange.responseCode == -1) {
+                val cause = e.cause ?: e
+                val part = if (index == null) "playlist" else "segment $index"
+                logger.warn("Jellyfin $part failed (${cause.javaClass.simpleName}): ${cleanPlaybackDetail(cause.message.orEmpty())}")
+            }
+            runCatching { exchange.sendResponseHeaders(502, -1) }
+        } finally { exchange.close() }
+    }
 
     private fun proxyUri(exchange: HttpExchange, initialUri: URI) {
         var connection: HttpURLConnection? = null
@@ -147,36 +187,42 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
         }
     }
 
-    private fun resolvePlaylistUri(base: URI, resolved: URI): String {
-        if (!resolved.host.equals(base.host, ignoreCase = true)) return resolved.toString()
+    private fun resolvePlaylistUri(base: URI, resolved: URI): URI {
+        if (resolved.rawAuthority == base.rawAuthority && resolved.scheme == base.scheme) return resolved
+        if (!resolved.host.equals(base.host, ignoreCase = true)) return resolved
         // Reverse-proxied media servers (e.g. Jellyfin) often embed their internal backend port
         // or scheme in playlist segment URLs; keep the public entry scheme and authority instead.
-        return buildString {
+        return URI(buildString {
             append(base.scheme).append("://").append(base.rawAuthority)
             resolved.rawPath?.let { append(it) }
             resolved.rawQuery?.let { append('?').append(it) }
             resolved.rawFragment?.let { append('#').append(it) }
-        }
+        })
     }
 
-    private fun rewritePlaylist(playlist: String, base: URI): String {
+    private fun rewritePlaylist(playlist: String, base: URI, media: MutableList<URI>? = null): String {
         val uriAttrRegex = Regex("""URI="([^"]+)"""")
         fun localUrl(raw: String): String {
             val resolved = base.resolve(raw)
             // FFmpeg checks the segment path extension before opening the URL, even
             // when the real filename is present in the proxy query string.
             val path = resolved.path.orEmpty()
+            val target = resolvePlaylistUri(base, resolved)
+            if (media != null && path.endsWith(".ts", true) && isMediaOrigin(target.toURL())) {
+                media.add(target)
+                return "http://127.0.0.1:${server.address.port}$fetchPath/${media.lastIndex}.ts"
+            }
             val suffix = when {
                 path.endsWith(".ts", true) -> ".ts"
                 path.endsWith(".m3u8", true) -> ".m3u8"
                 else -> ""
             }
-            val target = URLEncoder.encode(resolvePlaylistUri(base, resolved), Charsets.UTF_8)
-            return "http://127.0.0.1:${server.address.port}$fetchPath$suffix?u=$target"
+            val encoded = URLEncoder.encode(target.toString(), Charsets.UTF_8)
+            return "http://127.0.0.1:${server.address.port}$fetchPath$suffix?u=$encoded"
         }
         // Only Jellyfin's generated TS VOD playlist uses this offset. Keep its
         // header and segment URLs intact, including the original sequence numbers.
-        val lines = if (skipSegments == 0 || base != sourceUri) playlist.lineSequence() else {
+        val lines = if (skipSegments == null || skipSegments == 0 || base != sourceUri) playlist.lineSequence() else {
             val header = playlist.substringBefore("#EXTINF:")
                 .replace("#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-MEDIA-SEQUENCE:$skipSegments")
             var offset = playlist.indexOf("#EXTINF:")
@@ -204,6 +250,7 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
     }
 
     override fun close() {
+        jellyfin?.close()
         server.stop(0)
         connections.forEach { it.disconnect() }
         connections.clear()
