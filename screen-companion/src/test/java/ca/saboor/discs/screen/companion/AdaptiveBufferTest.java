@@ -20,8 +20,25 @@ class AdaptiveBufferTest {
     }
 
     private FrameAssembler.Frame frame(int number, int margin, int lead) {
-        var target = new VoicePlayback.Target(number, 2000 + margin, List.of(voice), lead, 0);
+        return frameAt(number, 2000 + margin, lead);
+    }
+
+    private FrameAssembler.Frame frameAt(int number, long targetMs, int lead) {
+        var target = new VoicePlayback.Target(number, targetMs, List.of(voice), lead, 0);
         return new FrameAssembler.Frame(7, 1, 1, new int[]{7}, new byte[32], 1, 64, 48, 1, number, true, target);
+    }
+
+    @Test void decodesOpeningPictureBeforeVoiceStartsAndPresentsItOnTime() {
+        var opening = frameAt(0, 0, 200);
+        assertTrue(buffer.offer(opening, 0));
+        assertTrue(buffer.offer(frameAt(1, 42, 200), 0));
+        assertSame(opening, buffer.poll(0));
+        assertNull(buffer.poll(0));
+
+        var presentation = new PresentationQueue<Integer>();
+        assertNull(presentation.present(7, 1, opening.timing(), 100, 40 * MS));
+        play(0, 80 * MS);
+        assertEquals(1, presentation.present(7, null, null, 0, 80 * MS));
     }
 
     @Test void holdsCompressedPicturesUntilDecodeWindowAndCatchesUp() {
