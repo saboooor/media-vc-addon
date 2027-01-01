@@ -48,8 +48,10 @@ final class AdaptiveBuffer {
         FrameAssembler.Frame due = null;
         while (!frames.isEmpty()) {
             var first = frames.getFirst();
-            // Keep most of the lead compressed. Only decode a small window before upload.
-            if (first.timing().remainingMs(now) > 55 && now - first.timing().receivedNs() < 800_000_000L) break;
+            // Decode the opening picture immediately to warm the decoder. PresentationQueue
+            // still holds it for voice. Keep the rest compressed until close to upload.
+            if (first.timing().targetMs() != 0 && first.timing().remainingMs(now) > 55
+                    && now - first.timing().receivedNs() < 800_000_000L) break;
             if (due != null) pressure++;
             due = frames.removeFirst();
             bytes -= due.jpeg().length;
