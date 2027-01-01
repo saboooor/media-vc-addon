@@ -213,9 +213,13 @@ class PlaybackControls(
     fun loadJellyfinAudioTracks() = jellyfinTrack()?.audioTracks?.invoke().orEmpty()
 
     @Synchronized fun selectJellyfinAudioTrack(track: ca.saboor.discs.jellyfin.JellyfinClient.AudioTrack?): Boolean {
-        if (transitionPartner != null || !hasJellyfinAudioTracks) return false
-        if (jellyfinTrack()?.selectedAudioTrack == track) return true
+        val movie = jellyfinTrack() ?: return false
+        if (transitionPartner != null || movie.audioTracks == null) return false
+        if (movie.selectedAudioTrack == track) return true
         val target = position
+        // With one active clock the decoder can switch behind queued audio.
+        // A paused or starting player needs its old queue discarded immediately.
+        if (players.size == 1 && !paused && transmission != null && movie.queueLanguage(track, target)) return true
         val replacements = players.map { player ->
             val current = player.playingTrack as? JellyfinTranscodedTrack ?: return false
             player to current.withAudioTrack(track, target).also { it.userData = current.userData }

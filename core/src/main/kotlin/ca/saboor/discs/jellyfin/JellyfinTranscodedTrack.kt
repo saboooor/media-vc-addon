@@ -22,9 +22,19 @@ internal class JellyfinTranscodedTrack(
     private val deferred: Boolean = false,
     val audioTracks: (() -> List<JellyfinClient.AudioTrack>)? = null,
     private val reloadAudio: ((Long, JellyfinClient.AudioTrack?) -> InternalAudioTrack)? = null,
-    val selectedAudioTrack: JellyfinClient.AudioTrack? = null,
+    selectedAudioTrack: JellyfinClient.AudioTrack? = null,
 ) : DelegatedAudioTrack(delegate.info) {
+    @Volatile var selectedAudioTrack: JellyfinClient.AudioTrack? = selectedAudioTrack
+        private set
     val canRestart: Boolean get() = durationMs > 0
+
+    fun queueLanguage(track: JellyfinClient.AudioTrack?, positionMs: Long): Boolean {
+        // The decoder may already have finished and be waiting for its final frames to drain.
+        if (reloadAudio == null || durationMs - positionMs <= BUFFER_MS) return false
+        selectedAudioTrack = track
+        return true
+    }
+
     fun restartAt(positionMs: Long): JellyfinTranscodedTrack =
         JellyfinTranscodedTrack(delegate, durationMs, reload,
             positionMs.coerceIn(0, (durationMs - 1).coerceAtLeast(0)), true, audioTracks, reloadAudio, selectedAudioTrack)
@@ -43,8 +53,13 @@ internal class JellyfinTranscodedTrack(
     override fun getSourceManager() = delegate.sourceManager
 
     override fun process(executor: LocalAudioTrackExecutor) {
-        fun load(at: Long) = reloadAudio?.invoke(at, selectedAudioTrack) ?: reload(at)
-        val initial = if (deferred) load(startPositionMs) else delegate
+        var language = selectedAudioTrack
+        fun load(at: Long, selected: JellyfinClient.AudioTrack?) = reloadAudio?.invoke(at, selected) ?: reload(at)
+        fun position(end: Long): Long {
+            val rawEnd = startPositionMs + end
+            return (userData as? PlaybackControls)?.decodedEndMs(rawEnd) ?: rawEnd
+        }
+        val initial = if (deferred) load(startPositionMs, language) else delegate
         if (!canRestart) return processDelegate(initial, executor)
         // Jellyfin may close a progressive transcode cleanly or mid-frame.
         // Only the complete movie should signal end-of-track to the player.
@@ -53,9 +68,23 @@ internal class JellyfinTranscodedTrack(
             val recovery = PlaybackRecoveryPolicy()
             var offset = 0L
             while (true) {
-                val audio = PartBuffer(executor.audioBuffer, offset)
+                if (Thread.interrupted()) throw InterruptedException()
+                val audio = PartBuffer(executor.audioBuffer, offset) { end ->
+                    val requested = selectedAudioTrack
+                    if (language != requested) {
+                        // Probe before closing the current stream. Switching back while
+                        // Jellyfin prepares the new track can then keep the old one.
+                        val replacement = load(position(end), requested)
+                        if (selectedAudioTrack == requested) throw LanguageChange(replacement, requested)
+                    }
+                }
                 try {
                     processDelegate(source, PartExecutor(source, executor, audio))
+                } catch (change: LanguageChange) {
+                    language = change.language
+                    source = change.track
+                    offset = audio.nextMs
+                    continue
                 } catch (e: Exception) {
                     if (audio.nextMs == offset || Thread.currentThread().isInterrupted ||
                         generateSequence<Throwable>(e) { it.cause }.none {
@@ -63,35 +92,47 @@ internal class JellyfinTranscodedTrack(
                         }) throw e
                 }
                 if (Thread.interrupted()) throw InterruptedException()
-                val rawEnd = startPositionMs + audio.nextMs
-                val next = (userData as? PlaybackControls)?.decodedEndMs(rawEnd) ?: rawEnd
+                val next = position(audio.nextMs)
                 if (!PlaybackRecoveryPolicy.endedEarly(durationMs, next) || audio.nextMs == offset) break
                 check(recovery.allow(audio.nextMs - offset)) { "Jellyfin audio repeatedly ended before the movie" }
                 logger.warn("Jellyfin audio ended early, resuming at ${next}ms (attempt ${recovery.attempts}/3)")
-                source = load(next)
+                language = selectedAudioTrack
+                source = load(next, language)
                 offset = audio.nextMs
             }
         }, null)
     }
 
     override fun makeShallowClone(): AudioTrack =
-        JellyfinTranscodedTrack(delegate.makeClone() as InternalAudioTrack, durationMs, reload, startPositionMs, deferred, audioTracks, reloadAudio, selectedAudioTrack)
+        JellyfinTranscodedTrack(delegate.makeClone() as InternalAudioTrack, durationMs, reload, startPositionMs,
+            deferred || selectedAudioTrack != null, audioTracks, reloadAudio, selectedAudioTrack)
 
-    private companion object {
-        val logger = org.slf4j.LoggerFactory.getLogger(JellyfinTranscodedTrack::class.java)
+    companion object {
+        // A cold language transcode can take just over two seconds to probe and reopen.
+        const val BUFFER_MS = 2500
+        private val logger = org.slf4j.LoggerFactory.getLogger(JellyfinTranscodedTrack::class.java)
     }
 }
 
 // Reuse the player's actual queue. Each Jellyfin response starts its timestamps at zero.
-private class PartBuffer(private val output: AudioFrameBuffer, private val offset: Long) : AudioFrameBuffer by output {
+private class PartBuffer(
+    private val output: AudioFrameBuffer,
+    private val offset: Long,
+    private val onQueued: (Long) -> Unit,
+) : AudioFrameBuffer by output {
     var nextMs = offset
         private set
     override fun consume(frame: AudioFrame) {
         val time = offset + frame.timecode
         output.consume(if (offset == 0L) frame else ImmutableAudioFrame(time, frame.data, frame.volume, frame.format))
         nextMs = time + frame.format.frameDuration()
+        onQueued(nextMs)
     }
 }
+
+// Stop only the current container read at a complete frame boundary.
+private class LanguageChange(val track: InternalAudioTrack, val language: JellyfinClient.AudioTrack?) :
+    RuntimeException(null, null, false, false)
 
 // Run the container's read in the outer movie's processing loop, which owns
 // interruption and termination. A seek always replaces the entire transcode.

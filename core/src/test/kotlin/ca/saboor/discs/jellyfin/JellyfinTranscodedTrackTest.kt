@@ -1,5 +1,6 @@
 package ca.saboor.discs.jellyfin
 
+import ca.saboor.discs.PlaybackControls
 import java.io.EOFException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
@@ -29,9 +30,14 @@ class JellyfinTranscodedTrackTest {
         }
     }
 
-    private fun play(track: JellyfinTranscodedTrack, expectError: Boolean = false): List<Long> {
+    private fun play(
+        track: JellyfinTranscodedTrack,
+        expectError: Boolean = false,
+        onFirstFrame: ((AudioPlayer) -> Unit)? = null,
+    ): List<Long> {
         val manager = DefaultAudioPlayerManager()
         val player = manager.createPlayer()
+        player.setFrameBufferDuration(JellyfinTranscodedTrack.BUFFER_MS)
         val errors = ConcurrentLinkedQueue<FriendlyException>()
         player.addListener(object : AudioEventAdapter() {
             override fun onTrackException(player: AudioPlayer, track: AudioTrack, exception: FriendlyException) {
@@ -44,7 +50,10 @@ class JellyfinTranscodedTrackTest {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             while (System.nanoTime() < deadline && (player.playingTrack != null || (expectError && errors.isEmpty()))) {
                 val frame = player.provide()
-                if (frame != null) frames.add(frame.timecode) else Thread.sleep(2)
+                if (frame != null) {
+                    if (frames.isEmpty()) onFirstFrame?.invoke(player)
+                    frames.add(frame.timecode)
+                } else Thread.sleep(2)
             }
             assertNull(player.playingTrack)
             assertEquals(expectError, errors.isNotEmpty())
@@ -66,6 +75,46 @@ class JellyfinTranscodedTrackTest {
             })
         assertEquals((0L until 7000L step 20).toList(), play(track))
         assertEquals(listOf(61_000L, 63_000L), resumed)
+    }
+
+    @Test fun `changing language during playback keeps the voice clock and queued frames`() {
+        val controls = PlaybackControls()
+        val selected = JellyfinClient.AudioTrack(2, "German", "deu", false, "item")
+        val requests = mutableListOf<Long>()
+        val track = JellyfinTranscodedTrack(Response(600), 12_000, { error("Lost selection") },
+            audioTracks = { listOf(selected) }, reloadAudio = { at, language ->
+                check(language == selected)
+                requests.add(at)
+                Response((12_000 - at.toInt()) / 20)
+            })
+        track.userData = controls
+        val frames = play(track) { player ->
+            controls.attach(player)
+            controls.frameSent(player, 0)
+            assertTrue(controls.selectJellyfinAudioTrack(selected))
+            assertSame(track, player.playingTrack)
+            assertEquals(0L, controls.transmittedPositionMs)
+            assertEquals(selected, track.restartAt(5000).selectedAudioTrack)
+        }
+        assertEquals((0L until 12_000L step 20).toList(), frames)
+        assertTrue(requests.single() in 20L until 12_000L)
+    }
+
+    @Test fun `switching back during a language probe keeps the original stream`() {
+        val selected = JellyfinClient.AudioTrack(2, "German", "deu", false, "item")
+        lateinit var track: JellyfinTranscodedTrack
+        var probes = 0
+        track = JellyfinTranscodedTrack(Response(600), 12_000, { error("Discarded the original stream") },
+            reloadAudio = { _, language ->
+                check(language == selected)
+                probes++
+                check(track.queueLanguage(null, 100))
+                Response(0, IllegalStateException("Canceled track was played"))
+            })
+        val frames = play(track) { assertTrue(track.queueLanguage(selected, 0)) }
+        assertEquals(1, probes)
+        assertNull(track.selectedAudioTrack)
+        assertEquals((0L until 12_000L step 20).toList(), frames)
     }
 
     @Test fun `a normal last frame and unknown duration never reopen`() {
