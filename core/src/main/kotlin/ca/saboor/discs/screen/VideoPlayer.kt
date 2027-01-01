@@ -522,7 +522,7 @@ class VideoPlayer(
             val prepared = Channel<Prepared>(24)
             advanceJob = CoroutineScope(currentCoroutineContext()).launch(Dispatchers.IO) {
                 try {
-                    val deliveryAhead = AdvanceDelivery(version, outputSize, colorInfoReady, effectiveStartMs)
+                    val deliveryAhead = AdvanceDelivery(version, outputSize, colorInfoReady, effectiveStartMs, ticket)
                     for (raw in buffer.frames) {
                         val frame = deliveryAhead.prepare(raw)
                         if (frame.raw == null) buffer.release(raw)
@@ -857,6 +857,7 @@ class VideoPlayer(
         val size: CompanionResolution.Size,
         color: Deferred<VideoColorInfo>,
         startMs: Long,
+        val ticket: Long?,
     ) {
         private val renderer = FrameRgb(size.width * size.height * 3, color)
         private val ramp = if (hasPlaylist) VideoLeadRamp(startMs) else null
@@ -868,6 +869,10 @@ class VideoPlayer(
             val viewers = getNearbyPlayers()
             val leads = viewers.filter(::canSendRgb).associateWith { CompanionScreens.lead(anchor, it, sync) }
             val lead = leads.values.maxOrNull() ?: 0
+            // Only the original movie opening has a known first voice sequence.
+            if (ramp != null && version == 1L && time == 0L && ticket != null && lead > 0) {
+                preroll?.requestLead(ticket, lead)
+            }
             val targetLead = ramp?.advance(time, lead) ?: lead.toLong()
             if (lead == 0) return normalFrame
 
@@ -875,12 +880,22 @@ class VideoPlayer(
             while (generation.get() == version) {
                 awaitResume()
                 val position = playbackPositionMs?.invoke()
-                if (position == null || preroll?.waiting() == true) {
+                val timing = videoTiming?.invoke(time)
+                val currentLead = when {
+                    position == null -> if (timing != null && preroll?.openingMs() != null) timing.leadMs.toLong() else null
+                    preroll?.waiting() == true -> null
+                    else -> timing?.leadMs?.toLong() ?: (time - position)
+                }
+                if (currentLead == null) {
                     delay(10)
                     continue
                 }
-                val timing = videoTiming?.invoke(time)
-                val remaining = (timing?.leadMs?.toLong() ?: (time - position)) - targetLead
+                if (position == null && time == 0L) {
+                    // Only carry the lead we actually got before the startup deadline.
+                    ramp?.prime(currentLead.coerceIn(0, lead.toLong()))
+                    break
+                }
+                val remaining = currentLead - targetLead
                 if (remaining <= 0) break
                 delay(remaining.coerceAtMost(30))
             }

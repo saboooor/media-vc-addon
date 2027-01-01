@@ -131,6 +131,28 @@ class PlaybackControlsTest {
         assertFalse(controls.awaitingAudio)
     }
 
+    @Test fun `only the opening of a movie can target voice sequence zero before transmission`() {
+        val decoder = Decoder()
+        val controls = PlaybackControls()
+        val ids = listOf(java.util.UUID.randomUUID())
+        val gate = controls.videoPreroll
+        controls.attach(decoder.player)
+        gate.begin()
+        gate.requestLead(gate.ticket(), 500)
+        assertNull(controls.videoTiming(0, ids))
+        gate.ready(gate.ticket())
+        assertTrue(gate.waiting())
+        val first = controls.videoTiming(0, ids)!!
+        assertEquals(0L, first.targetMs)
+        assertTrue(first.leadMs in 1..500)
+        assertEquals(42L, controls.videoTiming(42, ids)!!.targetMs)
+        assertNull(controls.transmittedPositionMs)
+        controls.frameSent(decoder.player, 0, 0)
+        assertEquals(42, controls.videoTiming(42, ids)!!.leadMs)
+        controls.seekTo(0)
+        assertNull(controls.videoTiming(0, ids))
+    }
+
     @Test fun `screens follow voice sequence across late joins and invalidate timing at seek`() {
         val decoder = Decoder()
         val controls = PlaybackControls()
