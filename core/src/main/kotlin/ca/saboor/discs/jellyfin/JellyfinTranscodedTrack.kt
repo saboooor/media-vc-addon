@@ -4,8 +4,12 @@ import ca.saboor.discs.PlaybackControls
 import ca.saboor.discs.PlaybackRecoveryPolicy
 import java.io.EOFException
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicReference
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrack
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.DelegatedAudioTrack
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.InternalAudioTrack
@@ -25,8 +29,8 @@ internal class JellyfinTranscodedTrack(
     private val reloadAudio: ((Long, JellyfinClient.AudioTrack?) -> InternalAudioTrack)? = null,
     selectedAudioTrack: JellyfinClient.AudioTrack? = null,
 ) : DelegatedAudioTrack(delegate.info) {
-    @Volatile var selectedAudioTrack: JellyfinClient.AudioTrack? = selectedAudioTrack
-        private set
+    private val selection = AtomicReference(selectedAudioTrack)
+    val selectedAudioTrack: JellyfinClient.AudioTrack? get() = selection.get()
     val canRestart: Boolean get() = durationMs > 0
     @Volatile internal var priming = canRestart
         private set
@@ -34,7 +38,7 @@ internal class JellyfinTranscodedTrack(
     fun queueLanguage(track: JellyfinClient.AudioTrack?, positionMs: Long): Boolean {
         // The decoder may already have finished and be waiting for its final frames to drain.
         if (reloadAudio == null || durationMs - positionMs <= BUFFER_MS) return false
-        selectedAudioTrack = track
+        selection.set(track)
         return true
     }
 
@@ -79,7 +83,16 @@ internal class JellyfinTranscodedTrack(
                     if (language != requested) {
                         // Probe before closing the current stream. Switching back while
                         // Jellyfin prepares the new track can then keep the old one.
-                        val replacement = load(position(end), requested)
+                        val replacement = try {
+                            load(position(end), requested)
+                        } catch (e: FriendlyException) {
+                            if (e.wasCancelled()) throw e
+                            // The existing stream is still readable. A second selection
+                            // made during the probe must survive its predecessor's failure.
+                            if (selection.compareAndSet(requested, language))
+                                logger.warn("Jellyfin audio track unavailable, keeping the current language")
+                            return@PartBuffer
+                        }
                         if (selectedAudioTrack == requested) throw LanguageChange(replacement, requested)
                     }
                 }
@@ -126,6 +139,12 @@ internal class JellyfinTranscodedTrack(
 
 // Keep network interruptions distinct from invalid container headers, even before the first frame.
 internal class InterruptedMovieStream : IOException("Interrupted Jellyfin movie audio")
+
+private fun FriendlyException.wasCancelled() = Thread.currentThread().isInterrupted ||
+    generateSequence<Throwable>(this) { it.cause }.any {
+        it is InterruptedException || it is CancellationException ||
+            (it is InterruptedIOException && it !is SocketTimeoutException)
+    }
 
 // Reuse the player's queue. The first Opus frame can be stamped at its end.
 // Anchor each response to the next queued timestamp, keeping relative timing.

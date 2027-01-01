@@ -128,6 +128,49 @@ class JellyfinTranscodedTrackTest {
         assertEquals((0L until 12_000L step 20).toList(), frames)
     }
 
+    @Test fun `a rejected language keeps the current audio and restores the selection`() {
+        val selected = JellyfinClient.AudioTrack(2, "German", "deu", false, "item")
+        var probes = 0
+        val track = JellyfinTranscodedTrack(Response(600), 12_000, { error("Discarded the original stream") },
+            reloadAudio = { _, language ->
+                check(language == selected)
+                probes++
+                throw FriendlyException("Unavailable", FriendlyException.Severity.COMMON, null)
+            })
+        val frames = play(track) { assertTrue(track.queueLanguage(selected, 0)) }
+        assertEquals(1, probes)
+        assertNull(track.selectedAudioTrack)
+        assertEquals((0L until 12_000L step 20).toList(), frames)
+    }
+
+    @Test fun `a failed language probe never undoes a newer request`() {
+        val first = JellyfinClient.AudioTrack(2, "German", "deu", false, "item")
+        val next = JellyfinClient.AudioTrack(3, "French", "fra", false, "item")
+        lateinit var track: JellyfinTranscodedTrack
+        val probes = mutableListOf<JellyfinClient.AudioTrack?>()
+        track = JellyfinTranscodedTrack(Response(600), 12_000, { error("Lost selection") },
+            reloadAudio = { at, language ->
+                probes.add(language)
+                if (language == first) {
+                    check(track.queueLanguage(next, 100))
+                    throw FriendlyException("Unavailable", FriendlyException.Severity.COMMON, null)
+                }
+                Response((12_000 - at.toInt()) / 20)
+            })
+        val frames = play(track) { assertTrue(track.queueLanguage(first, 0)) }
+        assertEquals(listOf(first, next), probes)
+        assertEquals(next, track.selectedAudioTrack)
+        assertEquals((0L until 12_000L step 20).toList(), frames)
+    }
+
+    @Test fun `losing the movie grant during a switch still stops playback`() {
+        val selected = JellyfinClient.AudioTrack(2, "German", "deu", false, "item")
+        val track = JellyfinTranscodedTrack(Response(600), 12_000, { error("Lost selection") },
+            reloadAudio = { _, _ -> throw JellyfinException("Jellyfin connection changed") })
+        val frames = play(track, expectError = true) { assertTrue(track.queueLanguage(selected, 0)) }
+        assertTrue(frames.size < 600)
+    }
+
     @Test fun `a normal last frame and unknown duration never reopen`() {
         for (duration in listOf(0L, 1000L, 1200L)) {
             val track = JellyfinTranscodedTrack(Response(50), duration, { error("Unexpected restart") })
