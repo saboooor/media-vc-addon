@@ -1,8 +1,17 @@
 package ca.saboor.discs.screen
 
+import ca.saboor.discs.jellyfin.JellyfinClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -35,6 +44,8 @@ internal class JellyfinHlsBuffer(
         Thread(task, "disc-jellyfin-segments").apply { isDaemon = true }
     }
     private val window = mutableMapOf<Int, Future<ByteArray?>>()
+    private val timers = CoroutineScope(Dispatchers.IO)
+    private var started = false // Only accessed by the segment reader.
 
     fun read(index: Int): ByteArray? {
         val request = synchronized(this) {
@@ -50,13 +61,17 @@ internal class JellyfinHlsBuffer(
 
     private fun download(uri: URI, playlist: Boolean = false): ByteArray? {
         val limit = if (playlist) MAX_PLAYLIST_BYTES else MAX_SEGMENT_BYTES
-        val request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(25))
+        // Preserve the cold transcode allowance. Once playing, retry a stuck
+        // request while the other buffered segment still covers the download.
+        val timeout = if (playlist || !started) Duration.ofSeconds(25) else SEGMENT_TIME
+        val request = HttpRequest.newBuilder(uri).timeout(timeout)
             .header("User-Agent", userAgent).header("Authorization", authorization).build()
         for (attempt in 1..3) {
             if (reader.isShutdown) throw InterruptedException()
             try {
                 val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
-                response.body().use { body ->
+                val stream = if (playlist) response.body() else SegmentStream(response.body())
+                stream.use { body ->
                     val status = response.statusCode()
                     if (status != 200) {
                         if (status !in 500..599 && status != 408 && status != 429)
@@ -71,6 +86,7 @@ internal class JellyfinHlsBuffer(
                     if (data.size > limit) return null
                     if (data.isEmpty() || (!playlist && data.size % TS_PACKET_BYTES != 0))
                         throw EOFException("Incomplete Jellyfin response")
+                    if (!playlist) started = true
                     return data
                 }
             } catch (e: IOException) {
@@ -81,14 +97,44 @@ internal class JellyfinHlsBuffer(
         return null
     }
 
+    // HttpRequest.timeout ends at the headers for an InputStream response.
+    // Measure inactivity so a slow but steadily arriving segment can finish.
+    private inner class SegmentStream(input: InputStream) : FilterInputStream(input) {
+        @Volatile private var lastRead = System.nanoTime()
+        @Volatile private var expired = false
+        private val timer = timers.launch {
+            var remaining = SEGMENT_TIME.toNanos()
+            while (remaining > 0) {
+                delay(remaining / 1_000_000 + 1)
+                remaining = SEGMENT_TIME.toNanos() - (System.nanoTime() - lastRead)
+            }
+            expired = true
+            runCatching { input.close() }
+        }
+
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            val count = super.read(bytes, offset, length)
+            if (expired) throw SocketTimeoutException("Jellyfin segment stalled")
+            lastRead = System.nanoTime()
+            return count
+        }
+
+        override fun close() {
+            timer.cancel()
+            super.close()
+        }
+    }
+
     @Synchronized
     override fun close() {
+        timers.cancel()
         reader.shutdownNow()
         window.values.forEach { it.cancel(true) }
         window.clear()
     }
 
     private companion object {
+        val SEGMENT_TIME: Duration = Duration.ofSeconds(JellyfinClient.VIDEO_SEGMENT_SECONDS.toLong())
         const val READ_AHEAD = 2
         const val TS_PACKET_BYTES = 188
         const val MAX_SEGMENT_BYTES = 6 * 1024 * 1024
