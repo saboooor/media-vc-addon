@@ -93,25 +93,23 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
             }
         }!!
         // Only this trusted, fixed Jellyfin route receives the user's header. Never follow references/redirects.
-        val url = client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", transcode = connection.transcodingEnabled)
+        val type = grant.type ?: "Audio"
         return try {
-            val track = backend.load(manager, url, grant.label)
-            if (!connection.transcodingEnabled || (grant.type ?: "Audio") in listOf("Audio", "AudioBook")) track
-            else JellyfinTranscodedTrack(track, grant.durationMs, { position ->
-                val seekUrl = client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", position)
-                backend.load(manager, seekUrl, grant.label)
-            }, audioTracks = {
-                val current = library.resolve(reference.identifier)
-                client.getAudioTracks(current.first.session, current.second.mediaId)
-            }, reloadAudio = { position, selected ->
+            if (!connection.transcodingEnabled || type == "Audio" || type == "AudioBook") {
+                val url = client.streamUrl(connection.session, grant.mediaId, type, transcode = connection.transcodingEnabled)
+                return backend.load(manager, url, grant.label)
+            }
+            fun reload(position: Long, selected: JellyfinClient.AudioTrack?): InternalAudioTrack {
                 // Recheck the grant on every language switch/restart, including disconnected owners.
                 val current = library.resolve(reference.identifier)
                 if (current.first.session !== connection.session) throw JellyfinException("Jellyfin connection changed. Restart playback.")
-                if (selected == null) {
-                    val audioUrl = client.streamUrl(connection.session, grant.mediaId, grant.type ?: "Audio", position)
-                    backend.load(manager, audioUrl, grant.label)
-                } else loadSelectedAudio(backend, manager, connection, grant, selected, position)
-            })
+                return loadMovieAudio(backend, manager, connection, grant, selected, position)
+            }
+            val track = loadMovieAudio(backend, manager, connection, grant, null, 0)
+            JellyfinTranscodedTrack(track, grant.durationMs, { reload(it, null) }, audioTracks = {
+                val current = library.resolve(reference.identifier)
+                client.getAudioTracks(current.first.session, current.second.mediaId)
+            }, reloadAudio = ::reload)
         } catch (e: FriendlyException) {
             if (!connection.transcodingEnabled && e.message?.contains("supported audio tracks", true) == true) {
                 return JellyfinLocalAudioTrack(AudioTrackInfo(grant.label, "Jellyfin", grant.durationMs,
@@ -130,23 +128,25 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
         }
     }
 
-    private fun loadSelectedAudio(
+    private fun loadMovieAudio(
         backend: Backend, manager: AudioPlayerManager, connection: JellyfinLibrary.Connection,
-        grant: JellyfinLibrary.Grant, track: JellyfinClient.AudioTrack, position: Long
+        grant: JellyfinLibrary.Grant, track: JellyfinClient.AudioTrack?, position: Long
     ): InternalAudioTrack {
-        fun load(limitVideo: Boolean): InternalAudioTrack {
-            val url = client.selectedAudioStreamUrl(connection.session, grant.mediaId, track, position, limitVideo)
+        fun load(preferred: Boolean): InternalAudioTrack {
+            val url = if (track == null) client.movieAudioUrl(connection.session, grant.mediaId, position, opus = preferred)
+                else client.selectedAudioStreamUrl(connection.session, grant.mediaId, track, position, limitVideo = preferred)
             return backend.load(manager, url, grant.label)
         }
-        if (connection.videoMaxHeight == 0) return load(limitVideo = false)
+        if (track != null && connection.videoMaxHeight == 0) return load(preferred = false)
         return try {
-            load(limitVideo = true)
+            // Opus avoids a brief silence at each MP3 or AAC restart.
+            load(preferred = true)
         } catch (e: Exception) {
-            // Some Jellyfin users can transcode audio but only copy video.
+            // Some servers reject Matroska audio or only allow copying the selected track's video.
             if (e !is FriendlyException && e !is JellyfinException) throw e
             val causes = generateSequence<Throwable>(e) { it.cause }
             if (Thread.currentThread().isInterrupted || causes.any { it is InterruptedException || it is InterruptedIOException }) throw e
-            load(limitVideo = false)
+            load(preferred = false)
         }
     }
 

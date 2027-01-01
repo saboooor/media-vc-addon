@@ -13,7 +13,7 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playb
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.ImmutableAudioFrame
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 
-/** Progressive transcodes have no finalized MP3 seek table or stable byte offsets. */
+/** Progressive transcodes have no stable byte offsets for seeking. */
 internal class JellyfinTranscodedTrack(
     private val delegate: InternalAudioTrack,
     private val durationMs: Long,
