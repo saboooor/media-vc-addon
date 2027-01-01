@@ -161,7 +161,9 @@ class PlaybackControls(
     @Volatile var initialPositionMs: Long = initialPositionMs
         private set
     /** Position of audio actually transmitted, unavailable while a new stream/seek buffers. */
-    internal val videoPreroll = ca.saboor.discs.screen.VideoPreroll()
+    internal val videoPreroll = ca.saboor.discs.screen.VideoPreroll {
+        players.none { (it.playingTrack as? JellyfinTranscodedTrack)?.priming == true }
+    }
     private data class Transmission(val positionMs: Long, val sequence: Long, val rate: Double)
     @Volatile private var transmission: Transmission? = null
     val transmittedPositionMs: Long? get() = transmission?.positionMs

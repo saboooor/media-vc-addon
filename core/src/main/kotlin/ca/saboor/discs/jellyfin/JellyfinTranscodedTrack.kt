@@ -28,6 +28,8 @@ internal class JellyfinTranscodedTrack(
     @Volatile var selectedAudioTrack: JellyfinClient.AudioTrack? = selectedAudioTrack
         private set
     val canRestart: Boolean get() = durationMs > 0
+    @Volatile internal var priming = canRestart
+        private set
 
     fun queueLanguage(track: JellyfinClient.AudioTrack?, positionMs: Long): Boolean {
         // The decoder may already have finished and be waiting for its final frames to drain.
@@ -71,6 +73,8 @@ internal class JellyfinTranscodedTrack(
             while (true) {
                 if (Thread.interrupted()) throw InterruptedException()
                 val audio = PartBuffer(executor.audioBuffer, offset) { end ->
+                    // An early disconnect can leave just a handful of playable frames.
+                    if (priming && (end >= BUFFER_MS || executor.audioBuffer.remainingCapacity == 0)) priming = false
                     val requested = selectedAudioTrack
                     if (language != requested) {
                         // Probe before closing the current stream. Switching back while
@@ -105,6 +109,7 @@ internal class JellyfinTranscodedTrack(
                 source = load(next, language)
                 offset = audio.nextMs
             }
+            priming = false // A short final part must drain even if the queue never filled.
         }, null)
     }
 

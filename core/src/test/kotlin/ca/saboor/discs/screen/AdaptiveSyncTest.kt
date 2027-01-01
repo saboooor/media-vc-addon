@@ -24,6 +24,23 @@ class AdaptiveSyncTest {
         assertFalse(gate.waiting(2 * second))
     }
 
+    @Test fun `a ready picture waits for voice only during the bounded startup`() {
+        var primed = false
+        val gate = VideoPreroll { primed }
+        gate.begin(0)
+        gate.allowJellyfinStartup(gate.ticket(), 0)
+        gate.ready(gate.ticket())
+        assertTrue(gate.waiting(second))
+        primed = true
+        assertFalse(gate.waiting(2 * second))
+        primed = false
+        assertFalse(gate.waiting(3 * second))
+        gate.begin(4 * second)
+        gate.allowJellyfinStartup(gate.ticket(), 4 * second)
+        gate.ready(gate.ticket())
+        assertFalse(gate.waiting(14 * second))
+    }
+
     @Test fun `cold Jellyfin startup is bounded from the initial request even across retries`() {
         val gate = VideoPreroll()
         gate.begin(second)
