@@ -142,6 +142,8 @@ class JellyfinAudioTrackSelectionTest {
                 assertTrue(videoPaths.first().contains("allowVideoStreamCopy=false"))
             }
             for (path in videoPaths) {
+                val audioCodec = if (path.contains("videoCodec=copy")) "aac" else "opus"
+                assertTrue(path.contains("audioCodec=$audioCodec"))
                 assertTrue(path.contains("audioStreamIndex=4"))
                 assertTrue(path.contains("mediaSourceId=source+1"))
                 assertTrue(path.contains("startTimeTicks=500000000"))
