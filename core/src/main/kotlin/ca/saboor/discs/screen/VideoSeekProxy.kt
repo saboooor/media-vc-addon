@@ -15,7 +15,8 @@ import java.util.concurrent.Executors
 /** A per-playback loopback bridge: Java handles TLS, while FFmpeg retains HTTP range seeking. */
 internal class VideoSeekProxy(private val source: String, private val userAgent: String,
     private val authorization: String? = null,
-    sourceHeaders: Map<String, String> = emptyMap()
+    sourceHeaders: Map<String, String> = emptyMap(),
+    private val skipSegments: Int = 0
 ) : AutoCloseable {
     private val sourceUri = URI(source)
     private val origin = sourceUri.toURL()
@@ -173,7 +174,19 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
             val target = URLEncoder.encode(resolvePlaylistUri(base, resolved), Charsets.UTF_8)
             return "http://127.0.0.1:${server.address.port}$fetchPath$suffix?u=$target"
         }
-        return playlist.lineSequence().joinToString("\n") { line ->
+        // Only Jellyfin's generated TS VOD playlist uses this offset. Keep its
+        // header and segment URLs intact, including the original sequence numbers.
+        val lines = if (skipSegments == 0 || base != sourceUri) playlist.lineSequence() else {
+            val header = playlist.substringBefore("#EXTINF:")
+                .replace("#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-MEDIA-SEQUENCE:$skipSegments")
+            var offset = playlist.indexOf("#EXTINF:")
+            repeat(skipSegments) {
+                offset = playlist.indexOf("#EXTINF:", offset + 1)
+                require(offset >= 0) { "Missing Jellyfin seek segment" }
+            }
+            (header + playlist.substring(offset)).lineSequence()
+        }
+        return lines.joinToString("\n") { line ->
             val trimmed = line.trim()
             when {
                 trimmed.isEmpty() -> line

@@ -89,7 +89,7 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
     // longer has to keep a progressive transcode connection alive for an entire movie.
     // Jellyfin seeks by segment number and rejects startTimeTicks on segment requests.
     internal fun cappedVideoPlaylistUrl(session: Session, itemId: String, maxHeight: Int): String =
-        session.baseUrl + "Videos/${mediaId(itemId)}/main.m3u8?segmentContainer=ts&segmentLength=3" +
+        session.baseUrl + "Videos/${mediaId(itemId)}/main.m3u8?segmentContainer=ts&segmentLength=$VIDEO_SEGMENT_SECONDS" +
             cappedVideoOptions(maxHeight) + "&playSessionId=${UUID.randomUUID()}"
 
     /** Progressive fallback for servers that cannot deliver HLS. */
@@ -211,6 +211,8 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
     }
 
     companion object {
+        internal const val VIDEO_SEGMENT_SECONDS = 3
+
         const val PAGE_SIZE = 45
         fun normalizeUrl(value: String): String {
             val uri = runCatching { URI(value.trim()) }.getOrNull()

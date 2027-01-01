@@ -78,9 +78,9 @@ class JellyfinVideoPlaybackTest {
         requireFfmpeg()
         val playlist = directory.resolve("main.m3u8")
         val generate = ProcessBuilder("ffmpeg", "-v", "error",
-            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=4",
-            "-c:v", "mpeg2video", "-g", "24", "-bf", "0", "-sc_threshold", "1000000000",
-            "-f", "hls", "-hls_time", "1", "-hls_list_size", "0", playlist.toString())
+            "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=12",
+            "-c:v", "mpeg2video", "-g", "72", "-bf", "0", "-sc_threshold", "1000000000",
+            "-f", "hls", "-hls_time", "3", "-hls_list_size", "0", playlist.toString())
             .redirectError(ProcessBuilder.Redirect.INHERIT).start()
         assertEquals(0, generate.waitFor())
 
@@ -116,14 +116,15 @@ class JellyfinVideoPlaybackTest {
         }
         server.start()
         try {
-            val filter = VideoPlayer.videoFilter(24, 64, 64).removeSuffix(",realtime")
-            val seek = listOf("-ss", "1.250")
-            val expected = decode(playlist.toString(), seek, filter)
+            // Seeking to 7.25s must match continuous decoding without probing the first six seconds.
+            val full = decode(playlist.toString(), emptyList(), VideoPlayer.videoFilter(24, 64, 64).removeSuffix(",realtime"))
+            val expected = full.copyOfRange(174 * 64 * 64 * 3, full.size)
             assertTrue(expected.isNotEmpty())
-            VideoSeekProxy(url, "screen", authorization).use { proxy ->
-                assertArrayEquals(expected, decode(proxy.url, seek + VideoPlayer.proxiedInputOptions(), filter))
+            VideoSeekProxy(url, "screen", authorization, skipSegments = 2).use { proxy ->
+                val filter = VideoPlayer.videoFilter(24, 64, 64, trimMs = 1250).removeSuffix(",realtime")
+                assertArrayEquals(expected, decode(proxy.url, VideoPlayer.proxiedInputOptions(), filter))
             }
-            assertTrue(requests.containsAll(listOf("main.m3u8", "main1.ts", "main2.ts", "main3.ts")))
+            assertEquals(setOf("main.m3u8", "main2.ts", "main3.ts"), requests.toSet())
         } finally { server.stop(0) }
     }
 
