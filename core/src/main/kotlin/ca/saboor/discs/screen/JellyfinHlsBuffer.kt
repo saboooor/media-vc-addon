@@ -20,7 +20,7 @@ import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 
-/** Buffer only the current and next two compressed TS segments from the authenticated movie origin. */
+/** Buffer a bounded window of compressed TS segments from the authenticated movie origin. */
 internal class JellyfinHlsBuffer(
     source: URI,
     private val userAgent: String,
@@ -46,10 +46,11 @@ internal class JellyfinHlsBuffer(
     private val window = mutableMapOf<Int, CompletableFuture<ByteArray?>>()
     private val timers = CoroutineScope(Dispatchers.IO)
     private var started = false // Only accessed by the segment reader.
+    @Volatile private var readAhead = 2
 
     fun read(index: Int): ByteArray? {
         val request = synchronized(this) {
-            val last = minOf(index + READ_AHEAD, urls.lastIndex)
+            val last = minOf(index + readAhead, urls.lastIndex)
             window.keys.removeIf { it !in index..last }
             for (number in index..last) {
                 window.getOrPut(number) { CompletableFuture.supplyAsync({ download(urls[number]) }, reader) }
@@ -70,6 +71,7 @@ internal class JellyfinHlsBuffer(
         val limit = if (playlist) MAX_PLAYLIST_BYTES else MAX_SEGMENT_BYTES
         // Preserve the cold transcode allowance. Once playing, retry a stuck
         // request while the other buffered segment still covers the download.
+        val start = System.nanoTime()
         val timeout = if (playlist || !started) Duration.ofSeconds(25) else SEGMENT_TIME
         val request = HttpRequest.newBuilder(uri).timeout(timeout)
             .header("User-Agent", userAgent).header("Authorization", authorization).build()
@@ -93,7 +95,12 @@ internal class JellyfinHlsBuffer(
                     if (data.size > limit) return null
                     if (data.isEmpty() || (!playlist && data.size % TS_PACKET_BYTES != 0))
                         throw EOFException("Incomplete Jellyfin response")
-                    if (!playlist) started = true
+                    if (!playlist) {
+                        // Once a retry would consume an entire segment of playback,
+                        // double the headroom for later stalls. Ignore cold startup.
+                        if (started && System.nanoTime() - start >= SEGMENT_TIME.toNanos() / 2) readAhead = 4
+                        started = true
+                    }
                     return data
                 }
             } catch (e: IOException) {
@@ -142,7 +149,6 @@ internal class JellyfinHlsBuffer(
 
     private companion object {
         val SEGMENT_TIME: Duration = Duration.ofSeconds(JellyfinClient.VIDEO_SEGMENT_SECONDS.toLong())
-        const val READ_AHEAD = 2
         const val TS_PACKET_BYTES = 188
         const val MAX_SEGMENT_BYTES = 6 * 1024 * 1024
         const val MAX_PLAYLIST_BYTES = 16 * 1024 * 1024
