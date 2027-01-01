@@ -52,12 +52,12 @@ exit 1
         ffmpeg.writeText("""#!/bin/sh
 echo "${'$'}*" >> '${calls.path}'
 case $(wc -l < '${calls.path}') in
-  2) pts=1 ;;
-  3) pts=3 ;;
+  2) pts=1; bytes=24 ;;
+  3) pts=3; bytes=12 ;;
   *) exit 1 ;;
 esac
 echo "showinfo s:2x2 pts_time:${'$'}pts" >&2
-head -c 24 /dev/zero
+head -c "${'$'}bytes" /dev/zero
 """)
         assertTrue(ffmpeg.setExecutable(true))
         val positions = mutableListOf<Long>()
@@ -75,12 +75,53 @@ head -c 24 /dev/zero
             assertEquals(3, commands.size)
             assertFalse(commands.first().contains("-ss "))
             assertTrue(commands.first().contains("-http_multiple 0 "))
+            assertTrue(commands.first().contains("-pix_fmt rgb24 "))
+            assertTrue(commands[1].contains("-pix_fmt rgb48le "))
+            assertTrue(commands.last().contains("-pix_fmt rgb24 "))
             assertTrue(commands.first().contains("trim=start=2121ms,setpts=PTS-STARTPTS,"))
             assertTrue(commands.first().contains("-t 4000ms "))
             assertFalse(commands[1].contains("-ss "))
             assertFalse(commands[1].contains("-t "))
             assertFalse(commands[1].contains("trim="))
             assertTrue(commands.last().contains("trim=start=121ms,setpts=PTS-STARTPTS,"))
+        } finally { player.stop() }
+    }
+
+    @Test fun `HDR detected on playlist output reopens once at full precision before display`(@TempDir folder: Path) = runBlocking {
+        org.junit.jupiter.api.Assumptions.assumeTrue(java.io.File("/bin/sh").canExecute())
+        val calls = folder.resolve("calls").toFile()
+        val ffmpeg = folder.resolve("decoder").toFile()
+        ffmpeg.writeText("""#!/bin/sh
+echo "${'$'}*" >> '${calls.path}'
+echo "Stream #0:0: Video: h264, yuv420p" >&2
+echo "showinfo s:2x2 pts_time:0" >&2
+echo "Output #0, rawvideo" >&2
+echo "Stream #0:0: Video: rawvideo (gbr/bt2020/smpte2084)" >&2
+case "${'$'}*" in
+  *rgb24*) head -c 12 /dev/zero ;;
+  *) head -c 24 /dev/zero ;;
+esac
+""")
+        assertTrue(ffmpeg.setExecutable(true))
+        val gate = VideoPreroll()
+        val done = CompletableDeferred<Unit>()
+        val screen = Screen("test", "empty", "NORTH", 1, 1, emptyList(), listOf(listOf(27)))
+        val player = VideoPlayer(screen, "http://example.invalid/main.m3u8?segmentContainer=ts",
+            ffmpegPath = ffmpeg.path, coroutineScope = this, preroll = gate,
+            playbackPositionMs = { if (gate.waiting()) null else 3250L },
+            sourceUrlForSeek = { error("HDR should stay on HLS") },
+            onCompletion = { done.complete(Unit) })
+        try {
+            gate.begin()
+            player.start(3250L)
+            withTimeout(5000) { done.await() }
+            val commands = calls.readLines()
+            assertEquals(2, commands.size)
+            assertTrue(commands.first().contains("-pix_fmt rgb24 "))
+            assertTrue(commands.last().contains("-pix_fmt rgb48le "))
+            assertTrue(commands.all { it.contains("trim=start=250ms") })
+            assertTrue(player.hasRenderedFrame)
+            assertFalse(gate.waiting())
         } finally { player.stop() }
     }
 
