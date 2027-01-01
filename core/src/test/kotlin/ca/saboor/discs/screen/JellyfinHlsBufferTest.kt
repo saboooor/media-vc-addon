@@ -44,6 +44,77 @@ class JellyfinHlsBufferTest {
     private val playlist = ("#EXTM3U\n" + (0..7).joinToString("") { "#EXTINF:3,\n$it.ts?session=private\n" } +
         "#EXT-X-ENDLIST\n").encodeToByteArray()
 
+    @Test fun `retries stalled playlist headers and accepts complete chunked movies`() {
+        val requests = AtomicInteger()
+        val release = CountDownLatch(1)
+        movie({ exchange ->
+            if (requests.incrementAndGet() == 1) release.await(15, TimeUnit.SECONDS)
+            else {
+                exchange.sendResponseHeaders(200, 0)
+                exchange.responseBody.write(playlist)
+            }
+        }) { proxy ->
+            try {
+                val response = URI(proxy.url).toURL().openConnection().apply { readTimeout = 7500 }
+                val manifest = response.getInputStream().bufferedReader().use { it.readText() }
+                assertTrue(manifest.trimEnd().endsWith("#EXT-X-ENDLIST"))
+                assertEquals(2, requests.get())
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun `a blocked first segment can recover inside the startup gate`() {
+        val attempts = AtomicInteger()
+        val release = CountDownLatch(1)
+        val data = ByteArray(188)
+        movie({ exchange ->
+            when {
+                exchange.requestURI.path == "/main.m3u8" -> exchange.reply(playlist)
+                exchange.requestURI.path == "/0.ts" && attempts.incrementAndGet() == 1 ->
+                    release.await(15, TimeUnit.SECONDS)
+                else -> exchange.reply(data)
+            }
+        }) { proxy ->
+            try {
+                val first = URI(proxy.url).toURL().readText().lines().first { it.startsWith("http") }
+                val response = URI(first).toURL().openConnection().apply { readTimeout = 9500 }
+                assertArrayEquals(data, response.getInputStream().use { it.readBytes() })
+                assertEquals(2, attempts.get())
+            } finally { release.countDown() }
+        }
+    }
+
+    @Test fun `retries a stalled playlist body and never caches an incomplete movie`() {
+        val requests = AtomicInteger()
+        val release = CountDownLatch(1)
+        movie({ exchange ->
+            when (requests.incrementAndGet()) {
+                1 -> {
+                    exchange.sendResponseHeaders(200, playlist.size.toLong())
+                    exchange.responseBody.write(playlist, 0, 16)
+                    exchange.responseBody.flush()
+                    release.await(15, TimeUnit.SECONDS)
+                }
+                2 -> {
+                    // A clean chunked response can still end in the middle of a movie.
+                    exchange.sendResponseHeaders(200, 0)
+                    exchange.responseBody.write(playlist, 0, playlist.size / 2)
+                }
+                else -> exchange.reply(playlist)
+            }
+        }) { proxy ->
+            try {
+                val url = URI(proxy.url).toURL()
+                val response = url.openConnection().apply { readTimeout = 7500 }
+                val manifest = response.getInputStream().bufferedReader().use { it.readText() }
+                assertTrue(manifest.trimEnd().endsWith("#EXT-X-ENDLIST"))
+                assertEquals(8, manifest.lineSequence().count { it.startsWith("http") })
+                assertEquals(manifest, url.readText())
+                assertEquals(3, requests.get())
+            } finally { release.countDown() }
+        }
+    }
+
     @Test fun `retries short and temporarily unavailable segments before serving, reading only two ahead`() {
         val requests = LinkedBlockingQueue<String>()
         val first = AtomicInteger()
