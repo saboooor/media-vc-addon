@@ -77,6 +77,35 @@ class JellyfinHlsBufferTest {
         }
     }
 
+    @Test fun `startup waits for the first prefetched segment but does not block decoding`() {
+        val allowNext = CountDownLatch(1)
+        val segment = ByteArray(188) { 0x47 }
+        movie({ exchange ->
+            when (exchange.requestURI.path) {
+                "/main.m3u8" -> exchange.reply(playlist)
+                "/1.ts" -> {
+                    allowNext.await(5, TimeUnit.SECONDS)
+                    exchange.reply(segment)
+                }
+                else -> exchange.reply(segment)
+            }
+        }) { proxy ->
+            try {
+                val parts = URI(proxy.url).toURL().readText().lines().filter { it.startsWith("http") }
+                assertArrayEquals(segment, URI(parts[0]).toURL().readBytes())
+                val ready = CompletableFuture<Unit>()
+                proxy.whenBuffered { ready.complete(Unit) }
+                assertFalse(ready.isDone)
+                allowNext.countDown()
+                ready.get(2, TimeUnit.SECONDS)
+                assertArrayEquals(segment, URI(parts[1]).toURL().readBytes())
+                val again = CompletableFuture<Unit>()
+                proxy.whenBuffered { again.complete(Unit) }
+                assertTrue(again.isDone)
+            } finally { allowNext.countDown() }
+        }
+    }
+
     @Test fun `stalled bodies and headers retry before returning incomplete video`() {
         val blocked = CountDownLatch(1)
         val bodies = AtomicInteger()

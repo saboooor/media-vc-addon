@@ -474,6 +474,7 @@ class VideoPlayer(
                 "(${buffer.capacity.toLong() * frameBytes / 1024 / 1024} MiB)")
             decoderJob = coroutineScope.launch(Dispatchers.IO) {
                 var first = true
+                var primed = false
                 buffer.decode { pixels ->
                     readMonitor.beginRead(System.nanoTime())
                     try {
@@ -483,8 +484,12 @@ class VideoPlayer(
                             val relativeMs = frameTimes.receiveCatching().getOrNull()
                                 ?: throw IOException("Missing video frame timestamp")
                             val count = decodedFrames.incrementAndGet()
-                            if (ticket != null && preroll?.waiting() == true &&
-                                (count >= buffer.capacity || relativeMs >= maxOf(300, sync.initial))) preroll.ready(ticket)
+                            if (!primed && ticket != null && preroll?.waiting() == true &&
+                                (count >= buffer.capacity || relativeMs >= maxOf(300, sync.initial))) {
+                                primed = true
+                                if (preferPlaylist && seekProxy != null) seekProxy.whenBuffered { preroll.ready(ticket) }
+                                else preroll.ready(ticket)
+                            }
                             if (first) {
                                 firstDecodedAtNanos.set(System.nanoTime())
                                 first = false

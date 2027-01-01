@@ -43,6 +43,8 @@ internal class VideoSeekProxy(private val source: String, private val userAgent:
         server.start()
     }
 
+    fun whenBuffered(release: () -> Unit) = jellyfin?.whenBuffered(release) ?: release()
+
     private fun handleFetch(exchange: HttpExchange) {
         if (jellyfin != null && exchange.requestURI.path.startsWith("$fetchPath/")) {
             val index = exchange.requestURI.path.substringAfter("$fetchPath/").removeSuffix(".ts").toIntOrNull()
