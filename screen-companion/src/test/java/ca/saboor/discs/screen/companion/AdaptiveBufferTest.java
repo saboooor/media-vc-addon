@@ -41,6 +41,25 @@ class AdaptiveBufferTest {
         assertEquals(1, presentation.present(7, null, null, 0, 80 * MS));
     }
 
+    @Test void keepsBothPicturesWhenABurstArrivesBeforeTheirDeadlines() {
+        play(100, 0);
+        var earlier = frame(1, 10, 140);
+        var later = frame(2, 52, 140);
+        assertTrue(buffer.offer(earlier, 0));
+        assertTrue(buffer.offer(later, 0));
+
+        assertSame(earlier, buffer.poll(0));
+        assertSame(later, buffer.poll(16 * MS));
+        assertNull(buffer.poll(32 * MS));
+    }
+
+    @Test void drainsStaleFramesUpToTheFirstPictureThatCanStillBeDisplayedOnTime() {
+        play(100, 0);
+        for (int i = 0; i < 4; i++) assertTrue(buffer.offer(frame(i, -75 + 42 * i, 140), 0));
+        assertEquals(2, buffer.poll(0).number());
+        assertEquals(3, buffer.poll(16 * MS).number());
+    }
+
     @Test void holdsCompressedPicturesUntilDecodeWindowAndCatchesUp() {
         play(100, 0);
         assertTrue(buffer.offer(frame(1, 320, 200), 0));
