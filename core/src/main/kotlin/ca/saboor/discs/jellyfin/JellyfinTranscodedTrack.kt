@@ -114,17 +114,20 @@ internal class JellyfinTranscodedTrack(
     }
 }
 
-// Reuse the player's actual queue. Each Jellyfin response starts its timestamps at zero.
+// Reuse the player's queue. The first Opus frame can be stamped at its end.
+// Anchor each response to the next queued timestamp, keeping relative timing.
 private class PartBuffer(
     private val output: AudioFrameBuffer,
     private val offset: Long,
     private val onQueued: (Long) -> Unit,
 ) : AudioFrameBuffer by output {
+    private var origin: Long? = null
     var nextMs = offset
         private set
     override fun consume(frame: AudioFrame) {
-        val time = offset + frame.timecode
-        output.consume(if (offset == 0L) frame else ImmutableAudioFrame(time, frame.data, frame.volume, frame.format))
+        val first = origin ?: frame.timecode.also { origin = it }
+        val time = offset + (frame.timecode - first)
+        output.consume(if (time == frame.timecode) frame else ImmutableAudioFrame(time, frame.data, frame.volume, frame.format))
         nextMs = time + frame.format.frameDuration()
         onQueued(nextMs)
     }

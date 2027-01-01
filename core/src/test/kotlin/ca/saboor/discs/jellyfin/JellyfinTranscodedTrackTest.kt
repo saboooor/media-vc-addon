@@ -17,13 +17,13 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playb
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 
 class JellyfinTranscodedTrackTest {
-    private class Response(val frames: Int, val error: Exception? = null) :
+    private class Response(val frames: Int, val error: Exception? = null, val firstMs: Long = 0) :
         BaseAudioTrack(AudioTrackInfo("Movie", "", 0, "audio", true, null)) {
         override fun process(executor: LocalAudioTrackExecutor) {
             val format = executor.processingContext.outputFormat
             executor.executeProcessingLoop({
                 repeat(frames) { n ->
-                    executor.audioBuffer.consume(ImmutableAudioFrame(n * format.frameDuration(), byteArrayOf(1), 100, format))
+                    executor.audioBuffer.consume(ImmutableAudioFrame(firstMs + n * format.frameDuration(), byteArrayOf(1), 100, format))
                 }
                 if (error != null) throw error
             }, null)
@@ -62,6 +62,16 @@ class JellyfinTranscodedTrackTest {
             player.destroy()
             manager.shutdown()
         }
+    }
+
+    @Test fun `Opus responses timestamped at the end of each frame never add gaps on reconnect`() {
+        val resumed = mutableListOf<Long>()
+        val track = JellyfinTranscodedTrack(Response(160, firstMs = 20), 9600, { at ->
+            resumed.add(at)
+            Response(160, firstMs = 20)
+        })
+        assertEquals((0L until 9600L step 20).toList(), play(track))
+        assertEquals(listOf(3200L, 6400L), resumed)
     }
 
     @Test fun `a clean cut and a partial frame both resume the selected language on one timeline`() {

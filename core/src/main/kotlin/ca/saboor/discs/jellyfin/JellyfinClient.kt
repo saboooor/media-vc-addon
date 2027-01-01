@@ -156,9 +156,12 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
         val video = if (limitVideo) {
             "&videoCodec=h264&allowVideoStreamCopy=false&maxWidth=426&maxHeight=240&maxFramerate=1&videoBitRate=64000"
         } else "&videoCodec=copy&allowVideoStreamCopy=true"
+        // Progressive AAC carries encoder priming into each language change or
+        // reconnect. Request Opus on the capped route and retain the AAC fallback.
+        val codec = if (limitVideo) "opus" else "aac"
         return session.baseUrl + "Videos/${mediaId(itemId)}/stream.mkv?static=false" +
             "&mediaSourceId=${URLEncoder.encode(track.mediaSourceId, Charsets.UTF_8)}&audioStreamIndex=${track.index}" +
-            video + "&audioCodec=aac&allowAudioStreamCopy=false" +
+            video + "&audioCodec=$codec&allowAudioStreamCopy=false" +
             "&audioBitRate=192000&audioChannels=2&subtitleStreamIndex=-1" +
             "&startTimeTicks=${positionMs.coerceIn(0, Long.MAX_VALUE / 10_000) * 10_000}&playSessionId=${UUID.randomUUID()}"
     }
