@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager
+import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.FriendlyException
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioReference
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.AudioTrack
 
@@ -27,19 +28,26 @@ class JellyfinAudioSourceManagerTest {
         put("data".toByteArray()); putInt(bytes)
     }.array()
 
-    @Test fun `a stalled movie reopens by timestamp without requesting byte ranges`() {
+    @Test fun `a stalled movie survives a temporary outage and reopens by timestamp without byte ranges`() {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val threads = Executors.newCachedThreadPool()
         server.executor = threads
         val release = CountDownLatch(1)
         val resumed = CountDownLatch(1)
         val requests = AtomicInteger()
+        val retries = AtomicInteger()
         val range = AtomicReference<String?>()
         val wav = wav(8 * 16_000)
         server.createContext("/Audio/") { exchange ->
             val position = exchange.requestURI.rawQuery.substringAfter("startTimeTicks=").substringBefore('&').toLong()
             exchange.requestHeaders.getFirst("Range")?.let { range.set(it) }
             val playback = requests.incrementAndGet() == 2 // First request probes the container.
+            // Two unavailable responses used to exhaust both container probes.
+            if (position > 0 && retries.incrementAndGet() <= 2) {
+                exchange.sendResponseHeaders(503, -1)
+                exchange.close()
+                return@createContext
+            }
             exchange.responseHeaders.set("Content-Type", "audio/wav")
             exchange.sendResponseHeaders(200, wav.size.toLong())
             exchange.responseBody.use { out ->
@@ -68,6 +76,7 @@ class JellyfinAudioSourceManagerTest {
             player.setFrameBufferDuration(JellyfinTranscodedTrack.BUFFER_MS)
             player.playTrack(track.makeClone())
             assertTrue(resumed.await(6, TimeUnit.SECONDS))
+            assertTrue(retries.get() >= 3)
             assertNull(range.get())
         } finally {
             release.countDown()
@@ -76,6 +85,45 @@ class JellyfinAudioSourceManagerTest {
             manager.shutdown()
             server.stop(0)
             threads.shutdownNow()
+        }
+    }
+
+    @Test fun `gateway retries are bounded and respect access errors and retry after`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val status = AtomicInteger()
+        val requests = AtomicInteger()
+        server.createContext("/Audio/") { exchange ->
+            requests.incrementAndGet()
+            val code = status.get()
+            if (code == 503) exchange.responseHeaders.add("Retry-After", "30")
+            exchange.sendResponseHeaders(code, -1)
+            exchange.close()
+        }
+        server.start()
+        val manager = DefaultAudioPlayerManager()
+        val library = JellyfinLibrary(folder.resolve("retry.json"))
+        val source = JellyfinAudioSourceManager(library)
+        try {
+            val session = JellyfinClient.Session("http://127.0.0.1:${server.address.port}/",
+                "0123456789abcdef0123456789abcdef", "token", "device")
+            val connection = library.connect(UUID.randomUUID(), session)
+            val movie = library.grant(connection, JellyfinClient.Media(
+                "abcdef0123456789abcdef0123456789", "Movie", "", "", 8_000, "Movie"))
+            val audio = library.grant(connection, JellyfinClient.Media(
+                "0123456789abcdef0123456789abcdef", "Audio", "", "", 8_000, "Audio"))
+            for ((code, expected) in listOf(408 to 3, 502 to 3, 504 to 3, 503 to 1, 429 to 1, 403 to 1)) {
+                status.set(code)
+                requests.set(0)
+                val ref = if (code == 403) audio else movie
+                assertThrows(FriendlyException::class.java) {
+                    source.loadItem(manager, AudioReference(ref, null))
+                }
+                assertEquals(expected, requests.get(), "HTTP $code")
+            }
+        } finally {
+            source.shutdown()
+            manager.shutdown()
+            server.stop(0)
         }
     }
 

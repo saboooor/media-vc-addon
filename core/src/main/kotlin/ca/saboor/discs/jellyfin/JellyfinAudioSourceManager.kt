@@ -20,9 +20,11 @@ import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.tools.io.Pe
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.*
 import su.plo.voice.lavaplayer.libs.com.sedmelluq.discord.lavaplayer.track.playback.LocalAudioTrackExecutor
 import su.plo.voice.lavaplayer.libs.org.apache.http.HttpResponse
+import su.plo.voice.lavaplayer.libs.org.apache.http.client.ServiceUnavailableRetryStrategy
 import su.plo.voice.lavaplayer.libs.org.apache.http.client.config.RequestConfig
 import su.plo.voice.lavaplayer.libs.org.apache.http.client.methods.HttpGet
 import su.plo.voice.lavaplayer.libs.org.apache.http.message.BasicHeader
+import su.plo.voice.lavaplayer.libs.org.apache.http.protocol.HttpContext
 
 class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
     private val ffmpeg: () -> String = { "ffmpeg" }) : AudioSourceManager {
@@ -96,6 +98,24 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
         }
     }
 
+    private class ServiceUnavailable(status: Int) : FriendlyException(
+        "Jellyfin audio is temporarily unavailable (HTTP $status).", Severity.COMMON, null)
+
+    // LavaPlayer discards the status when a media GET fails. Preserve temporary
+    // failures so they cannot trigger a second batch of requests in another codec.
+    private object AudioRequestRetry : ServiceUnavailableRetryStrategy {
+        override fun retryRequest(response: HttpResponse, executionCount: Int, context: HttpContext): Boolean {
+            val status = response.statusLine.statusCode
+            if (status == 429) throw ServiceUnavailable(status)
+            if (status != 408 && status !in 502..504) return false
+            if (executionCount >= 3 || response.containsHeader("Retry-After")) throw ServiceUnavailable(status)
+            return true
+        }
+
+        // Leave most of the queued five seconds for a cold reopen.
+        override fun getRetryInterval() = 200L
+    }
+
     private val client = JellyfinClient()
     private val backends = ConcurrentHashMap<UUID, Backend>()
     private val retirement = library.onRetire { old ->
@@ -126,6 +146,7 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
                     }
                     configureBuilder { builder ->
                         builder.disableRedirectHandling()
+                        builder.setServiceUnavailableRetryStrategy(AudioRequestRetry)
                         builder.setDefaultHeaders(listOf(BasicHeader("Authorization",
                             JellyfinClient.authorization(connection.session.deviceId, connection.session.token))))
                     }
@@ -183,6 +204,7 @@ class JellyfinAudioSourceManager(private val library: JellyfinLibrary,
             load(preferred = true)
         } catch (e: Exception) {
             // Some servers reject Matroska audio or only allow copying the selected track's video.
+            if (e is ServiceUnavailable) throw e
             if (e !is FriendlyException && e !is JellyfinException) throw e
             val causes = generateSequence<Throwable>(e) { it.cause }
             if (Thread.currentThread().isInterrupted || causes.any { it is InterruptedException || it is InterruptedIOException }) throw e
