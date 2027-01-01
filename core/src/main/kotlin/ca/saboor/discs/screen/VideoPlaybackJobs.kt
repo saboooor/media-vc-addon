@@ -47,10 +47,17 @@ internal class VideoPlaybackJobs(
         next.start()
     }
 
-    @Synchronized fun stop() {
+    @Synchronized fun stop(afterDecoder: (() -> Unit)? = null) {
+        if (stopped) return
         stopped = true
         requested.getAndSet(null)?.cancel()
-        running?.cancel()
+        val active = running
+        active?.cancel()
         interrupt()
+        // Wait for the running decoder's proxy to cancel its segment reads, even if
+        // a newer seek was queued. No pending request can start another decoder now.
+        if (afterDecoder != null) {
+            if (active == null) afterDecoder() else active.invokeOnCompletion { afterDecoder() }
+        }
     }
 }

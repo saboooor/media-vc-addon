@@ -529,11 +529,13 @@ class ScreenManager : PluginKoinComponent {
                         else -> configured
                     }
                 } else null
+                val playlist = if (jellyfin != null && jfClient != null && jfVideoMaxHeight != null) {
+                    jfClient.cappedVideoPlaylist(jellyfin.first.session, jellyfin.second.mediaId, jfVideoMaxHeight)
+                } else null
                 val initialScreenFps = screen.effectiveVideoFps(maxVideoFps)
                 val resolvedUrl = if (externalYoutube != null) externalVideo?.url ?: fallbackImg.orEmpty()
                 else if (jellyfin != null && jfClient != null) {
-                    if (jfVideoMaxHeight == null) jfClient.videoStreamUrl(jellyfin.first.session, jellyfin.second.mediaId)
-                    else jfClient.cappedVideoPlaylistUrl(jellyfin.first.session, jellyfin.second.mediaId, jfVideoMaxHeight)
+                    playlist?.url ?: jfClient.videoStreamUrl(jellyfin.first.session, jellyfin.second.mediaId)
                 } else runInterruptible { VideoSourceResolver.resolveVideoUrl(
                     identifier = identifier,
                     audioPlayerManager = audioPlayerManager,
@@ -601,6 +603,7 @@ class ScreenManager : PluginKoinComponent {
                         "Screen '${screen.name}' playback starting: source='${VideoPlayer.describeSource(resolvedUrl)}', ffmpeg='$resolvedFfmpegPath'"
                     )
                     stage.set("Buffering first frame")
+                    videoPlayer.onStopped = playlist?.stop
                     request.start(videoPlayer)
                 }
                 if (jellyfin != null) {

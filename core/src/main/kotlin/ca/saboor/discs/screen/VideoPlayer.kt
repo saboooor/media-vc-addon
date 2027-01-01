@@ -111,6 +111,7 @@ class VideoPlayer(
     @Volatile
     private var isCurrentlyImage = false
 
+    internal var onStopped: (() -> Unit)? = null
     private val stopped = AtomicBoolean(false)
     private val playback = VideoPlaybackJobs(
         coroutineScope + Dispatchers.IO,
@@ -1198,7 +1199,7 @@ class VideoPlayer(
 
     fun stop() {
         if (stopped.compareAndSet(false, true)) {
-            playback.stop()
+            playback.stop(onStopped)
             clearScreen(true)
         }
     }

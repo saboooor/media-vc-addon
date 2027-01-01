@@ -89,7 +89,7 @@ class JellyfinVideoPlaybackTest {
         val requests = ConcurrentLinkedQueue<String>()
         val session = JellyfinClient.Session("http://127.0.0.1:${server.address.port}/jf/", "user", "secret", "device")
         val authorization = JellyfinClient.authorization(session.deviceId, session.token)
-        val url = JellyfinClient().cappedVideoPlaylistUrl(session, id, 512)
+        val url = JellyfinClient().cappedVideoPlaylist(session, id, 512).url
         assertTrue(url.startsWith("${session.baseUrl}Videos/$id/main.m3u8?"))
         assertTrue(url.contains("maxHeight=512"))
         assertFalse(url.contains("startTimeTicks"))
