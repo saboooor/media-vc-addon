@@ -26,9 +26,7 @@ public abstract class ScreenPlayback implements ClientModInitializer {
     private static final Map<Integer, Texture> textures = new LinkedHashMap<>(16, .75f, true);
     private static final ConcurrentMap<Integer, ScreenDecoder> streams = new ConcurrentHashMap<>();
     private static final PresentationQueue<ScreenDecoder.Decoded> presentation = new PresentationQueue<>();
-    private static final ExecutorService decoder = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "vcb-screen-decoder"); t.setDaemon(true); return t;
-    });
+    private static final ExecutorService decoder = Executors.newSingleThreadExecutor(VideoDecoderThread::new);
     private static final AtomicBoolean decoding = new AtomicBoolean();
     private static int ticks;
     private static net.minecraft.client.multiplayer.ClientLevel level;
