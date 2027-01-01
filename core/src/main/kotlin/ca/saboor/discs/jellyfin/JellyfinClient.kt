@@ -73,13 +73,19 @@ class JellyfinClient(private val http: HttpClient = HttpClient.newBuilder()
     fun logout(session: Session) { request(session.baseUrl, "Sessions/Logout", session.deviceId, session.token, JsonObject()) }
 
     fun streamUrl(session: Session, itemId: String, type: String = "Audio", startPositionMs: Long = 0, transcode: Boolean = true): String =
-        if (!transcode && type !in listOf("Audio", "AudioBook")) videoStreamUrl(session, itemId)
-        else session.baseUrl + "Audio/${mediaId(itemId)}/stream" +
-            if (type in listOf("Audio", "AudioBook")) "?static=true"
-            else "?container=mp3&audioCodec=mp3&audioBitRate=192000&audioChannels=2&static=false" +
-                "&startTimeTicks=${startPositionMs.coerceIn(0, Long.MAX_VALUE / 10_000) * 10_000}" +
-                // Jellyfin keys progressive transcode files by session, not startTimeTicks.
-                "&playSessionId=${java.util.UUID.randomUUID()}"
+        when {
+            type == "Audio" || type == "AudioBook" -> session.baseUrl + "Audio/${mediaId(itemId)}/stream?static=true"
+            !transcode -> videoStreamUrl(session, itemId)
+            else -> movieAudioUrl(session, itemId, startPositionMs, opus = false)
+        }
+
+    internal fun movieAudioUrl(session: Session, itemId: String, startPositionMs: Long, opus: Boolean): String {
+        val format = if (opus) "container=mka&audioCodec=opus" else "container=mp3&audioCodec=mp3"
+        return session.baseUrl + "Audio/${mediaId(itemId)}/stream?$format&audioBitRate=192000&audioChannels=2&static=false" +
+            "&startTimeTicks=${startPositionMs.coerceIn(0, Long.MAX_VALUE / 10_000) * 10_000}" +
+            // Jellyfin keys progressive transcode files by session, not startTimeTicks.
+            "&playSessionId=${UUID.randomUUID()}"
+    }
 
     fun videoStreamUrl(session: Session, itemId: String, maxHeight: Int? = null, startPositionMs: Long = 0): String =
         if (maxHeight != null && maxHeight > 0) cappedVideoStreamUrl(session, itemId, maxHeight, startPositionMs)

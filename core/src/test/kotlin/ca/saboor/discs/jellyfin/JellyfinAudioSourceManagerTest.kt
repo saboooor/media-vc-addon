@@ -24,6 +24,7 @@ class JellyfinAudioSourceManagerTest {
         server.executor = serverExecutor
         val authorization = AtomicReference<String?>()
         val requestedPath = AtomicReference<String?>()
+        val rejectedSeek = AtomicReference<String?>()
         val wav = ByteBuffer.allocate(44 + 16000).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt(36 + 16000); put("WAVEfmt ".toByteArray()); putInt(16)
             putShort(1); putShort(1); putInt(8000); putInt(16000); putShort(2); putShort(16)
@@ -31,7 +32,14 @@ class JellyfinAudioSourceManagerTest {
         }.array()
         server.createContext("/jellyfin/Audio/") { exchange ->
             // Exceed LavaPlayer's default three-second socket timeout.
-            Thread.sleep(3_500)
+            if (requestedPath.get() == null) Thread.sleep(3_500)
+            val path = exchange.requestURI.toString()
+            if (path.contains("container=mka") && path.contains("startTimeTicks=500000000")) {
+                rejectedSeek.set(path)
+                exchange.sendResponseHeaders(415, -1)
+                exchange.close()
+                return@createContext
+            }
             authorization.set(exchange.requestHeaders.getFirst("Authorization"))
             requestedPath.set(exchange.requestURI.toString())
             exchange.responseHeaders.set("Content-Type", "audio/wav")
@@ -70,6 +78,8 @@ class JellyfinAudioSourceManagerTest {
             val videoRef = library.grant(restored, JellyfinClient.Media(
                 "abcdef0123456789abcdef0123456789", "Movie", "", "", 120_000, "Movie"))
             val video = source.loadItem(playerManager, AudioReference(videoRef, null)) as AudioTrack
+            assertTrue(requestedPath.get()!!.contains("container=mka&audioCodec=opus"))
+            assertTrue(requestedPath.get()!!.contains("audioChannels=2"))
             assertFalse(video.isSeekable)
             assertEquals(120_000L, video.duration)
             video.position = 0
@@ -94,7 +104,7 @@ class JellyfinAudioSourceManagerTest {
                 assertEquals(50_000L, videoSeek)
                 assertTrue(player.isPaused)
                 assertEquals(65, player.volume)
-                assertFalse(player.playingTrack.isSeekable) // Native MP3 byte seeking stays disabled.
+                assertFalse(player.playingTrack.isSeekable) // Native byte seeking stays disabled.
                 assertEquals(50_000L, player.playingTrack.makeClone().position)
                 val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
                 var path: String? = null
@@ -107,7 +117,9 @@ class JellyfinAudioSourceManagerTest {
                     Thread.sleep(20)
                 }
                 assertNotNull(path)
-                assertTrue(path!!.contains("startTimeTicks=500000000"))
+                assertNotNull(rejectedSeek.get())
+                assertTrue(path!!.contains("container=mp3&audioCodec=mp3"))
+                assertTrue(path.contains("startTimeTicks=500000000"))
                 assertTrue(authorization.get()!!.contains("Token=\"private-token\""))
             } finally { controls.detach(player); player.destroy() }
             library.setTranscoding(connection.owner, false)
