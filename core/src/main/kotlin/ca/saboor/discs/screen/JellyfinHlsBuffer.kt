@@ -76,18 +76,22 @@ internal class JellyfinHlsBuffer(
 
     private fun download(uri: URI, playlist: Boolean = false): ByteArray? {
         val limit = if (playlist) MAX_PLAYLIST_BYTES else MAX_SEGMENT_BYTES
-        // Preserve the cold transcode allowance. Once playing, retry a stuck
-        // request while the other buffered segment still covers the download.
         val start = System.nanoTime()
-        val timeout = if (playlist || !started) Duration.ofSeconds(25) else SEGMENT_TIME
-        val request = HttpRequest.newBuilder(uri).timeout(timeout)
-            .header("User-Agent", userAgent).header("Authorization", authorization).build()
+        val request = HttpRequest.newBuilder(uri)
+            .header("User-Agent", userAgent).header("Authorization", authorization)
         for (attempt in 1..3) {
             if (reader.isShutdown) throw InterruptedException()
             try {
-                val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
-                val stream = if (playlist) response.body() else SegmentStream(response.body())
-                stream.use { body ->
+                // Leave room for one retry within the audio startup gate. Fetching
+                // the first TS can start a transcode, so give it twice as long.
+                val timeout = when {
+                    !playlist && started -> SEGMENT_TIME
+                    attempt > 1 -> Duration.ofSeconds(25) // Preserve the cold start allowance.
+                    playlist -> SEGMENT_TIME
+                    else -> SEGMENT_TIME.multipliedBy(2)
+                }
+                val response = http.send(request.timeout(timeout).build(), HttpResponse.BodyHandlers.ofInputStream())
+                ProgressStream(response.body()).use { body ->
                     val status = response.statusCode()
                     if (status != 200) {
                         if (status !in 500..599 && status != 408 && status != 429)
@@ -102,6 +106,10 @@ internal class JellyfinHlsBuffer(
                     if (data.size > limit) return null
                     if (data.isEmpty() || (!playlist && data.size % TS_PACKET_BYTES != 0))
                         throw EOFException("Incomplete Jellyfin response")
+                    // Without Content-Length a clean disconnect may look like a
+                    // shorter, live playlist. Only cache a complete movie.
+                    if (playlist && length < 0 && data.decodeToString().lineSequence().none { it.trim() == "#EXT-X-ENDLIST" })
+                        throw EOFException("Incomplete Jellyfin playlist")
                     if (!playlist) {
                         // Once a retry would consume an entire segment of playback,
                         // double the headroom for later stalls. Ignore cold startup.
@@ -119,8 +127,8 @@ internal class JellyfinHlsBuffer(
     }
 
     // HttpRequest.timeout ends at the headers for an InputStream response.
-    // Measure inactivity so a slow but steadily arriving segment can finish.
-    private inner class SegmentStream(input: InputStream) : FilterInputStream(input) {
+    // Measure inactivity so a slow but steadily arriving response can finish.
+    private inner class ProgressStream(input: InputStream) : FilterInputStream(input) {
         @Volatile private var lastRead = System.nanoTime()
         @Volatile private var expired = false
         private val timer = timers.launch {
@@ -135,7 +143,7 @@ internal class JellyfinHlsBuffer(
 
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
             val count = super.read(bytes, offset, length)
-            if (expired) throw SocketTimeoutException("Jellyfin segment stalled")
+            if (expired) throw SocketTimeoutException("Jellyfin response stalled")
             lastRead = System.nanoTime()
             return count
         }
