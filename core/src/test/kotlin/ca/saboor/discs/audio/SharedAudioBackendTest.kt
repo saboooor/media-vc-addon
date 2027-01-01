@@ -78,9 +78,13 @@ class SharedAudioBackendTest {
             val controls = PlaybackControls().apply { togglePause() }
             try {
                 val job = manager.startTrackJob(load(loader), pv, 32, svc, controls)
-                withTimeout(5000) { while (controls.duration == 0L) delay(1) }
-                val players = PlaybackControls::class.java.getDeclaredField("players").apply { isAccessible = true }
-                assertEquals(1, (players.get(controls) as Collection<*>).size)
+                val players = PlaybackControls::class.java.getDeclaredField("players")
+                    .apply { isAccessible = true }.get(controls) as Collection<*>
+                // attach publishes the duration before adding the player. Wait for
+                // the player itself before checking both startup invariants.
+                withTimeout(5000) { while (players.isEmpty()) delay(1) }
+                assertEquals(1, players.size)
+                assertTrue(controls.duration > 0L)
                 assertTrue(pvFrames.isEmpty())
                 assertTrue(svcFrames.isEmpty())
                 if (cancel) job.cancelAndJoin() else {
@@ -91,7 +95,7 @@ class SharedAudioBackendTest {
                     pvFrames.indices.forEach { assertSame(pvFrames[it], svcFrames[it]) }
                 }
                 assertNull(controls.failure)
-                assertEquals(0, (players.get(controls) as Collection<*>).size)
+                assertTrue(players.isEmpty())
                 assertEquals(1, removed.get())
                 assertTrue(ended.get() >= 1)
                 assertTrue(flushed.get() >= 1)
